@@ -1,88 +1,141 @@
-import {useEffect, useMemo, useRef, useState} from 'react';
+import {useCallback, useEffect, useRef, useState} from 'react';
 import {
-  Bookmark,
-  BookmarkCheck,
   ChevronLeft,
   ChevronRight,
+  Clock,
   LogOut,
   Menu,
-  Play,
+  RefreshCw,
   Search,
+  Trash2,
   User,
   X,
 } from 'lucide-react';
 import {BrandLogo} from './components/BrandLogo';
-import {PosterVisual} from './components/PosterVisual';
-import {MovieModal} from './components/MovieModal';
+import {CatalogPosterCard} from './components/CatalogPosterCard';
+import {TitleWatchPage} from './components/TitleWatchPage';
 import {AuthModal} from './components/AuthModal';
 import {SiteFooter} from './components/SiteFooter';
 import {InfoPageView} from './components/InfoPageView';
 import {INFO_PAGE_ORDER, type InfoPageId} from './data/legalPages';
+import {GENRES, type GenreId} from './data/catalog';
 import {
-  GENRES,
-  MOVIES,
-  type GenreId,
-  type MovieItem,
-} from './data/catalog';
+  fetchMetadataItem,
+  fetchTrending,
+  fetchVibixItem,
+  searchMetadataCatalog,
+  searchVibixCatalog,
+  type CatalogTitle,
+  type WatchHistoryItem,
+} from './lib/kinoApi';
 
-function parseHashToInfoPage(): InfoPageId | null {
-  const hash = window.location.hash.replace(/^#\/?/, '').trim() as InfoPageId;
-  return INFO_PAGE_ORDER.includes(hash) ? hash : null;
-}
-
-type MediaFilter = 'all' | 'film' | 'series' | 'saved';
+type MediaFilter = 'all' | 'movie' | 'tv' | 'saved';
 
 interface UserProfile {
   name: string;
   email: string;
 }
 
-const STORAGE_SAVED_KEY = 'kinoplus_saved_ids';
+const STORAGE_SAVED_KEY = 'kinoplus_saved_titles_v2';
+const STORAGE_HISTORY_KEY = 'kinoplus_watch_history_v1';
 const STORAGE_USER_KEY = 'kinoplus_user';
+const MAX_HISTORY_ITEMS = 16;
+
+function parseHashRoute(): {
+  infoPage: InfoPageId | null;
+  watch: {source: 'vibix' | 'metadata'; id: string} | null;
+} {
+  const clean = window.location.hash.replace(/^#\/?/, '').trim();
+  if (!clean) return {infoPage: null, watch: null};
+
+  if (INFO_PAGE_ORDER.includes(clean as InfoPageId)) {
+    return {infoPage: clean as InfoPageId, watch: null};
+  }
+
+  const watchMatch = /^watch\/(vibix|metadata)\/([a-zA-Z0-9_-]{1,64})$/.exec(clean);
+  if (watchMatch) {
+    return {
+      infoPage: null,
+      watch: {
+        source: watchMatch[1] as 'vibix' | 'metadata',
+        id: watchMatch[2],
+      },
+    };
+  }
+
+  return {infoPage: null, watch: null};
+}
+
+function readJsonStorage<T>(key: string, fallback: T): T {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? (JSON.parse(raw) as T) : fallback;
+  } catch {
+    return fallback;
+  }
+}
 
 export default function App() {
-  const [searchQuery, setSearchQuery] = useState('');
+  const [searchInput, setSearchInput] = useState('');
+  const [debouncedQuery, setDebouncedQuery] = useState('');
   const [activeGenre, setActiveGenre] = useState<GenreId | null>(null);
   const [mediaFilter, setMediaFilter] = useState<MediaFilter>('all');
+
+  const [trendingItems, setTrendingItems] = useState<CatalogTitle[]>([]);
+  const [trendingPage, setTrendingPage] = useState(1);
+  const [trendingTotalPages, setTrendingTotalPages] = useState(1);
+  const [trendingLoading, setTrendingLoading] = useState(true);
+  const [trendingLoadingMore, setTrendingLoadingMore] = useState(false);
+  const [trendingError, setTrendingError] = useState<string | null>(null);
+  const [trendingReloadToken, setTrendingReloadToken] = useState(0);
+
+  const [searchResults, setSearchResults] = useState<CatalogTitle[]>([]);
+  const [searchLoading, setSearchLoading] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [searchReloadToken, setSearchReloadToken] = useState(0);
+
   const [menuOpen, setMenuOpen] = useState(false);
   const [authOpen, setAuthOpen] = useState(false);
 
-  const [selectedMovie, setSelectedMovie] = useState<MovieItem | null>(null);
-  const [startInPlayer, setStartInPlayer] = useState(false);
-  const [activeInfoPage, setActiveInfoPage] = useState<InfoPageId | null>(() =>
-    parseHashToInfoPage()
+  const [activeInfoPage, setActiveInfoPage] = useState<InfoPageId | null>(
+    () => parseHashRoute().infoPage
   );
+  const [activeTitle, setActiveTitle] = useState<CatalogTitle | null>(null);
+  const [activeResume, setActiveResume] = useState<{
+    season?: number;
+    episode?: number;
+  }>({});
 
-  const [savedIds, setSavedIds] = useState<string[]>(() => {
-    try {
-      const raw = localStorage.getItem(STORAGE_SAVED_KEY);
-      return raw ? JSON.parse(raw) : ['severny-svet', 'posledniy-mayak'];
-    } catch {
-      return ['severny-svet', 'posledniy-mayak'];
-    }
-  });
-
-  const [user, setUser] = useState<UserProfile | null>(() => {
-    try {
-      const raw = localStorage.getItem(STORAGE_USER_KEY);
-      return raw ? JSON.parse(raw) : null;
-    } catch {
-      return null;
-    }
-  });
+  const [savedItems, setSavedItems] = useState<CatalogTitle[]>(() =>
+    readJsonStorage<CatalogTitle[]>(STORAGE_SAVED_KEY, [])
+  );
+  const [watchHistory, setWatchHistory] = useState<WatchHistoryItem[]>(() =>
+    readJsonStorage<WatchHistoryItem[]>(STORAGE_HISTORY_KEY, [])
+  );
+  const [user, setUser] = useState<UserProfile | null>(() =>
+    readJsonStorage<UserProfile | null>(STORAGE_USER_KEY, null)
+  );
 
   const catalogRef = useRef<HTMLElement>(null);
   const genresRef = useRef<HTMLElement>(null);
   const genreScrollRef = useRef<HTMLDivElement>(null);
-  const searchInputRef = useRef<HTMLInputElement>(null);
 
+  // Persist favorites, watch history, and profile
   useEffect(() => {
     try {
-      localStorage.setItem(STORAGE_SAVED_KEY, JSON.stringify(savedIds));
+      localStorage.setItem(STORAGE_SAVED_KEY, JSON.stringify(savedItems));
     } catch {
       // Ignore storage quota issues
     }
-  }, [savedIds]);
+  }, [savedItems]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_HISTORY_KEY, JSON.stringify(watchHistory));
+    } catch {
+      // Ignore storage quota issues
+    }
+  }, [watchHistory]);
 
   useEffect(() => {
     try {
@@ -96,64 +149,333 @@ export default function App() {
     }
   }, [user]);
 
+  // Debounce live search by 300ms
   useEffect(() => {
-    const handleHashChange = () => {
-      setActiveInfoPage(parseHashToInfoPage());
+    const timer = window.setTimeout(() => {
+      setDebouncedQuery(searchInput.trim());
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [searchInput]);
+
+  // Load trending showcase from open /api/kino/metadata/trending
+  useEffect(() => {
+    const apiType =
+      mediaFilter === 'movie'
+        ? 'movie'
+        : mediaFilter === 'tv'
+          ? 'tv'
+          : 'all';
+
+    const controller = new AbortController();
+    let active = true;
+
+    const load = async () => {
+      setTrendingLoading(true);
+      setTrendingError(null);
+      try {
+        const res = await fetchTrending(apiType, 1, controller.signal);
+        if (!active) return;
+        setTrendingItems(res.items);
+        setTrendingPage(res.page);
+        setTrendingTotalPages(res.totalPages);
+      } catch (err) {
+        if (!active || controller.signal.aborted) return;
+        setTrendingError(
+          err instanceof Error
+            ? err.message
+            : 'Не удалось загрузить тренды. Попробуйте позже.'
+        );
+      } finally {
+        if (active) setTrendingLoading(false);
+      }
+    };
+
+    void load();
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [mediaFilter === 'movie' ? 'movie' : mediaFilter === 'tv' ? 'tv' : 'all', trendingReloadToken]);
+
+  const handleLoadMoreTrending = async () => {
+    if (trendingLoadingMore || trendingPage >= trendingTotalPages) return;
+    const nextPage = trendingPage + 1;
+    const apiType =
+      mediaFilter === 'movie'
+        ? 'movie'
+        : mediaFilter === 'tv'
+          ? 'tv'
+          : 'all';
+
+    setTrendingLoadingMore(true);
+    try {
+      const res = await fetchTrending(apiType, nextPage);
+      setTrendingItems((prev) => {
+        const seen = new Set(prev.map((i) => i.id));
+        const unique = res.items.filter((i) => !seen.has(i.id));
+        return [...prev, ...unique];
+      });
+      setTrendingPage(res.page);
+      setTrendingTotalPages(res.totalPages);
+    } catch {
+      // Keep existing items visible
+    } finally {
+      setTrendingLoadingMore(false);
+    }
+  };
+
+  // Live search via /api/kino/ext/search (with fallback to metadata/search)
+  const effectiveSearchQuery = useCallback(() => {
+    if (debouncedQuery.length >= 2) return debouncedQuery;
+    if (activeGenre) {
+      return GENRES.find((g) => g.id === activeGenre)?.name ?? '';
+    }
+    return '';
+  }, [debouncedQuery, activeGenre]);
+
+  const activeQueryString = effectiveSearchQuery();
+
+  useEffect(() => {
+    if (!activeQueryString || activeQueryString.length < 2) {
+      setSearchResults([]);
+      setSearchError(null);
+      setSearchLoading(false);
+      return;
+    }
+
+    const controller = new AbortController();
+    let active = true;
+
+    const runSearch = async () => {
+      setSearchLoading(true);
+      setSearchError(null);
+      try {
+        let items = await searchVibixCatalog(
+          activeQueryString,
+          30,
+          controller.signal
+        );
+        if (items.length === 0 && active) {
+          items = await searchMetadataCatalog(
+            activeQueryString,
+            'all',
+            1,
+            controller.signal
+          );
+        }
+        if (!active) return;
+        setSearchResults(items);
+      } catch (err) {
+        if (!active || controller.signal.aborted) return;
+        // Try metadata search fallback if ext/search timed out or failed
+        try {
+          const fallbackItems = await searchMetadataCatalog(
+            activeQueryString,
+            'all',
+            1,
+            controller.signal
+          );
+          if (!active) return;
+          setSearchResults(fallbackItems);
+        } catch {
+          if (!active) return;
+          setSearchError(
+            err instanceof Error
+              ? err.message
+              : 'Не удалось выполнить поиск. Попробуйте ещё раз.'
+          );
+        }
+      } finally {
+        if (active) setSearchLoading(false);
+      }
+    };
+
+    void runSearch();
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [activeQueryString, searchReloadToken]);
+
+  // Restore direct #/watch/... or #/terms hash on load / back / forward
+  const restoreWatchFromHash = useCallback(
+    async (source: 'vibix' | 'metadata', id: string) => {
+      const fromSaved = savedItems.find((i) => i.id === id);
+      if (fromSaved) {
+        setActiveTitle(fromSaved);
+        return;
+      }
+      const fromHistory = watchHistory.find((h) => h.id === id);
+      if (fromHistory) {
+        setActiveResume({
+          season: fromHistory.season,
+          episode: fromHistory.episode,
+        });
+        setActiveTitle({
+          id: fromHistory.id,
+          source: fromHistory.source,
+          mediaType: fromHistory.mediaType,
+          title: fromHistory.title,
+          year: fromHistory.year,
+          rating: null,
+          runtime: null,
+          countries: [],
+          genres: [],
+          cast: [],
+          description: '',
+          posterUrl: fromHistory.posterUrl,
+          backdropUrl: null,
+          kpId: fromHistory.kpId,
+          imdbId: fromHistory.imdbId,
+          altPlayer: null,
+          seasons: [],
+          voiceovers: [],
+        });
+      }
+      try {
+        const fetched =
+          source === 'vibix'
+            ? await fetchVibixItem(id)
+            : await fetchMetadataItem(id);
+        if (fetched) setActiveTitle(fetched);
+      } catch {
+        // Ignore if unreachable
+      }
+    },
+    [savedItems, watchHistory]
+  );
+
+  useEffect(() => {
+    const syncRoute = () => {
+      const route = parseHashRoute();
+      setActiveInfoPage(route.infoPage);
+      if (route.watch) {
+        void restoreWatchFromHash(route.watch.source, route.watch.id);
+      } else {
+        setActiveTitle(null);
+      }
       window.scrollTo({top: 0, behavior: 'auto'});
     };
-    window.addEventListener('hashchange', handleHashChange);
-    return () => window.removeEventListener('hashchange', handleHashChange);
+    syncRoute();
+    window.addEventListener('hashchange', syncRoute);
+    return () => window.removeEventListener('hashchange', syncRoute);
   }, []);
+
+  const clearHash = () => {
+    if (window.location.hash) {
+      window.history.pushState(
+        null,
+        '',
+        window.location.pathname + window.location.search
+      );
+    }
+  };
 
   const openInfoPage = (id: InfoPageId) => {
     setMenuOpen(false);
+    setActiveTitle(null);
     setActiveInfoPage(id);
     window.location.hash = `#/${id}`;
     window.scrollTo({top: 0, behavior: 'smooth'});
   };
 
-  const leaveInfoPage = (afterLeave?: () => void) => {
-    if (window.location.hash) {
-      window.history.pushState(null, '', window.location.pathname + window.location.search);
-    }
+  const openWatchPage = (
+    item: CatalogTitle,
+    resume?: {season?: number; episode?: number}
+  ) => {
+    setMenuOpen(false);
     setActiveInfoPage(null);
+    setActiveResume(resume ?? {});
+    setActiveTitle(item);
+    window.location.hash = `#/watch/${item.source}/${encodeURIComponent(item.id)}`;
+    window.scrollTo({top: 0, behavior: 'smooth'});
+  };
+
+  const resumeHistoryItem = (entry: WatchHistoryItem) => {
+    openWatchPage(
+      {
+        id: entry.id,
+        source: entry.source,
+        mediaType: entry.mediaType,
+        title: entry.title,
+        year: entry.year,
+        rating: null,
+        runtime: null,
+        countries: [],
+        genres: [],
+        cast: [],
+        description: '',
+        posterUrl: entry.posterUrl,
+        backdropUrl: null,
+        kpId: entry.kpId,
+        imdbId: entry.imdbId,
+        altPlayer: null,
+        seasons: [],
+        voiceovers: [],
+      },
+      {season: entry.season, episode: entry.episode}
+    );
+  };
+
+  const leaveOverlayPages = (afterLeave?: () => void) => {
+    clearHash();
+    setActiveInfoPage(null);
+    setActiveTitle(null);
     if (afterLeave) {
       window.setTimeout(afterLeave, 40);
     }
   };
 
-  const toggleSave = (id: string) => {
-    setSavedIds((prev) =>
-      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
+  const toggleSaveItem = (item: CatalogTitle) => {
+    setSavedItems((prev) =>
+      prev.some((s) => s.id === item.id)
+        ? prev.filter((s) => s.id !== item.id)
+        : [item, ...prev]
     );
   };
 
-  const spotlightMovie =
-    MOVIES.find((m) => m.id === 'posledniy-mayak') ?? MOVIES[3];
-
-  const openMovie = (movie: MovieItem, playImmediately = false) => {
-    setSelectedMovie(movie);
-    setStartInPlayer(playImmediately);
-  };
+  const recordHistory = useCallback(
+    (item: CatalogTitle, season?: number, episode?: number) => {
+      setWatchHistory((prev) => {
+        const nextEntry: WatchHistoryItem = {
+          id: item.id,
+          source: item.source,
+          mediaType: item.mediaType,
+          title: item.title,
+          year: item.year,
+          posterUrl: item.posterUrl,
+          kpId: item.kpId,
+          imdbId: item.imdbId,
+          season,
+          episode,
+          watchedAt: Date.now(),
+        };
+        const filtered = prev.filter((h) => h.id !== item.id);
+        return [nextEntry, ...filtered].slice(0, MAX_HISTORY_ITEMS);
+      });
+    },
+    []
+  );
 
   const scrollToCatalog = () => {
-    leaveInfoPage(() => {
+    leaveOverlayPages(() => {
       catalogRef.current?.scrollIntoView({behavior: 'smooth', block: 'start'});
     });
   };
 
   const scrollToGenres = () => {
-    leaveInfoPage(() => {
+    leaveOverlayPages(() => {
       genresRef.current?.scrollIntoView({behavior: 'smooth', block: 'start'});
     });
   };
 
   const resetToHome = () => {
-    setSearchQuery('');
+    setSearchInput('');
+    setDebouncedQuery('');
     setActiveGenre(null);
     setMediaFilter('all');
     setMenuOpen(false);
-    leaveInfoPage(() => {
+    leaveOverlayPages(() => {
       window.scrollTo({top: 0, behavior: 'smooth'});
     });
   };
@@ -165,86 +487,99 @@ export default function App() {
     });
   };
 
-  const filteredMovies = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    return MOVIES.filter((movie) => {
-      if (mediaFilter === 'film' && movie.type !== 'film') return false;
-      if (mediaFilter === 'series' && movie.type !== 'series') return false;
-      if (mediaFilter === 'saved' && !savedIds.includes(movie.id)) return false;
-      if (activeGenre && movie.genre !== activeGenre) return false;
-      if (q) {
-        const haystack = [
-          movie.title,
-          movie.genreLabel,
-          movie.director,
-          movie.country,
-          String(movie.year),
-          movie.cast.join(' '),
-        ]
-          .join(' ')
-          .toLowerCase();
-        return haystack.includes(q);
+  const handleGenreClick = (id: GenreId) => {
+    if (id === 'series') {
+      setActiveGenre(null);
+      setSearchInput('');
+      setDebouncedQuery('');
+      setMediaFilter('tv');
+    } else {
+      setSearchInput('');
+      setDebouncedQuery('');
+      setMediaFilter('all');
+      setActiveGenre((prev) => (prev === id ? null : id));
+    }
+    window.setTimeout(() => {
+      catalogRef.current?.scrollIntoView({behavior: 'smooth', block: 'start'});
+    }, 40);
+  };
+
+  const handleSearchChange = (value: string) => {
+    setSearchInput(value);
+    if (value.trim().length > 0 && (activeInfoPage || activeTitle)) {
+      leaveOverlayPages();
+    }
+    if (value.trim().length >= 2) {
+      setActiveGenre(null);
+      if (mediaFilter === 'saved') setMediaFilter('all');
+    }
+  };
+
+  const isSearchMode = activeQueryString.length >= 2 && mediaFilter !== 'saved';
+  const displayedItems = (() => {
+    if (mediaFilter === 'saved') return savedItems;
+    if (isSearchMode) {
+      if (mediaFilter === 'movie') {
+        return searchResults.filter((i) => i.mediaType === 'movie');
       }
-      return true;
-    });
-  }, [searchQuery, activeGenre, mediaFilter, savedIds]);
+      if (mediaFilter === 'tv') {
+        return searchResults.filter((i) => i.mediaType === 'tv');
+      }
+      return searchResults;
+    }
+    return trendingItems;
+  })();
+
+  const isLoadingGrid = isSearchMode ? searchLoading : mediaFilter === 'saved' ? false : trendingLoading;
+  const gridError = isSearchMode ? searchError : mediaFilter === 'saved' ? null : trendingError;
 
   const activeGenreName = activeGenre
     ? GENRES.find((g) => g.id === activeGenre)?.name
     : null;
 
-  const catalogHeading = searchQuery.trim()
-    ? `Поиск: «${searchQuery.trim()}»`
-    : activeGenreName
-      ? activeGenreName
-      : mediaFilter === 'saved'
-        ? 'Избранное'
-        : mediaFilter === 'series'
-          ? 'Сериалы'
-          : mediaFilter === 'film'
-            ? 'Фильмы'
-            : 'Сейчас смотрят';
+  const catalogHeading =
+    mediaFilter === 'saved'
+      ? 'Избранное'
+      : debouncedQuery.length >= 2
+        ? `Поиск: «${debouncedQuery}»`
+        : activeGenreName
+          ? activeGenreName
+          : mediaFilter === 'tv'
+            ? 'Сериалы в тренде'
+            : mediaFilter === 'movie'
+              ? 'Фильмы в тренде'
+              : 'В тренде';
 
-  const handleGenreClick = (id: GenreId) => {
-    setActiveGenre((prev) => (prev === id ? null : id));
-    setMediaFilter('all');
-    window.setTimeout(scrollToCatalog, 40);
-  };
+  const savedIdSet = new Set(savedItems.map((i) => i.id));
 
   return (
     <div className="min-h-screen bg-[#0F0F0F] text-[#F5F5F5]">
-      {/* Clean pure-neutral header */}
+      {/* Pure neutral header */}
       <header className="sticky top-0 z-30 bg-[#0F0F0F]/95 backdrop-blur-md">
         <div className="mx-auto flex max-w-[1280px] items-center gap-4 px-5 py-4 sm:gap-7 sm:px-8">
           <BrandLogo onClick={resetToHome} />
 
-          {/* Desktop search bar */}
+          {/* Desktop live search bar */}
           <div className="relative hidden flex-1 md:flex md:max-w-[560px]">
             <Search
               className="pointer-events-none absolute left-4 top-1/2 h-[18px] w-[18px] -translate-y-1/2 text-[#9A9A9A]"
               aria-hidden="true"
             />
             <input
-              ref={searchInputRef}
               type="search"
-              value={searchQuery}
-              onChange={(e) => {
-                setSearchQuery(e.target.value);
-                if (e.target.value.trim().length > 0 && activeInfoPage) {
-                  leaveInfoPage();
-                }
-                if (e.target.value.trim().length === 1) {
-                  setMediaFilter('all');
-                }
-              }}
-              placeholder="Поиск по фильму, жанру, режиссёру или году"
+              value={searchInput}
+              onChange={(e) => handleSearchChange(e.target.value)}
+              placeholder="Поиск по базе фильмов и сериалов..."
               className="h-11 w-full rounded-full border border-white/[0.07] bg-[#1F1F1F] pl-11 pr-10 text-[14.5px] text-[#F5F5F5] placeholder:text-[#858585] transition-colors focus:border-[#FFE01B]/70 focus:bg-[#262626] focus:outline-none"
               aria-label="Поиск по каталогу"
             />
-            {searchQuery && (
+            {searchInput && (
               <button
                 type="button"
-                onClick={() => setSearchQuery('')}
+                onClick={() => {
+                  setSearchInput('');
+                  setDebouncedQuery('');
+                }}
                 className="absolute right-3 top-1/2 flex h-7 w-7 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full text-[#9A9A9A] transition-colors hover:bg-white/10 hover:text-white"
                 aria-label="Очистить поиск"
               >
@@ -288,7 +623,7 @@ export default function App() {
           </div>
         </div>
 
-        {/* Mobile search row */}
+        {/* Mobile live search bar */}
         <div className="px-5 pb-3 md:hidden">
           <div className="relative">
             <Search
@@ -297,21 +632,19 @@ export default function App() {
             />
             <input
               type="search"
-              value={searchQuery}
-              onChange={(e) => {
-                setSearchQuery(e.target.value);
-                if (e.target.value.trim().length > 0 && activeInfoPage) {
-                  leaveInfoPage();
-                }
-              }}
-              placeholder="Поиск фильма или жанра"
+              value={searchInput}
+              onChange={(e) => handleSearchChange(e.target.value)}
+              placeholder="Поиск фильма или сериала..."
               className="h-11 w-full rounded-full border border-white/[0.07] bg-[#1F1F1F] pl-10 pr-10 text-sm text-[#F5F5F5] placeholder:text-[#858585] focus:border-[#FFE01B]/70 focus:outline-none"
               aria-label="Поиск по каталогу"
             />
-            {searchQuery && (
+            {searchInput && (
               <button
                 type="button"
-                onClick={() => setSearchQuery('')}
+                onClick={() => {
+                  setSearchInput('');
+                  setDebouncedQuery('');
+                }}
                 className="absolute right-3 top-1/2 -translate-y-1/2 text-[#9A9A9A]"
                 aria-label="Очистить поиск"
               >
@@ -322,6 +655,7 @@ export default function App() {
         </div>
       </header>
 
+      {/* Main content switcher: Legal Page | Watch Page | Live Catalog */}
       {activeInfoPage ? (
         <main className="min-h-[65vh]">
           <InfoPageView
@@ -329,300 +663,302 @@ export default function App() {
             onBackToCatalog={resetToHome}
           />
         </main>
+      ) : activeTitle ? (
+        <main className="min-h-[65vh]">
+          <TitleWatchPage
+            initialItem={activeTitle}
+            isSaved={savedIdSet.has(activeTitle.id)}
+            initialSeason={activeResume.season}
+            initialEpisode={activeResume.episode}
+            onBack={() => leaveOverlayPages()}
+            onToggleSave={toggleSaveItem}
+            onRecordHistory={recordHistory}
+          />
+        </main>
       ) : (
-      <main className="mx-auto max-w-[1280px] px-5 pb-16 sm:px-8">
-        <h1 className="sr-only">Кино Плюс — онлайн-кинотеатр</h1>
-        {/* Genres section — always one horizontal swipeable row */}
-        <section ref={genresRef} className="mt-4 scroll-mt-24">
-          <div className="flex items-center justify-between gap-4">
-            <h2 className="font-display text-[24px] font-bold tracking-tight text-[#F5F5F5] sm:text-[28px]">
-              Жанры
-            </h2>
+        <main className="mx-auto max-w-[1280px] px-5 pb-16 sm:px-8">
+          <h1 className="sr-only">Кино Плюс — онлайн-кинотеатр</h1>
 
-            <div className="hidden items-center gap-2 sm:flex">
-              <button
-                type="button"
-                onClick={() => scrollGenresRow('left')}
-                aria-label="Прокрутить жанры влево"
-                className="flex h-9 w-9 cursor-pointer items-center justify-center rounded-xl border border-white/[0.08] bg-[#1A1A1A] text-[#F5F5F5] transition-colors hover:bg-[#262626] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#FFE01B]"
-              >
-                <ChevronLeft className="h-4 w-4" />
-              </button>
-              <button
-                type="button"
-                onClick={() => scrollGenresRow('right')}
-                aria-label="Прокрутить жанры вправо"
-                className="flex h-9 w-9 cursor-pointer items-center justify-center rounded-xl border border-white/[0.08] bg-[#1A1A1A] text-[#F5F5F5] transition-colors hover:bg-[#262626] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#FFE01B]"
-              >
-                <ChevronRight className="h-4 w-4" />
-              </button>
-            </div>
-          </div>
-
-          <div
-            ref={genreScrollRef}
-            className="no-scrollbar -mx-5 mt-3 flex snap-x snap-mandatory flex-nowrap gap-3.5 overflow-x-auto px-5 py-1.5 scroll-pl-5 sm:mx-0 sm:px-1 sm:scroll-pl-1"
-          >
-            {GENRES.map((genre) => {
-              const isSelected = activeGenre === genre.id;
-              return (
-                <button
-                  key={genre.id}
-                  type="button"
-                  onClick={() => handleGenreClick(genre.id)}
-                  style={{
-                    backgroundColor: genre.bgColor,
-                    color: genre.textColor,
-                  }}
-                  className={`group relative flex h-[108px] w-[236px] shrink-0 snap-start cursor-pointer flex-col justify-between overflow-hidden rounded-[22px] p-5 text-left transition-transform duration-150 hover:-translate-y-0.5 focus:outline-none focus-visible:ring-2 focus-visible:ring-white sm:h-[114px] sm:w-[272px] lg:w-[292px] ${
-                    isSelected
-                      ? 'ring-2 ring-white ring-offset-2 ring-offset-[#0F0F0F]'
-                      : ''
-                  }`}
-                >
-                  <span
-                    aria-hidden="true"
-                    className="pointer-events-none absolute -right-6 -top-6 h-28 w-28 rotate-12 rounded-3xl"
-                    style={{backgroundColor: genre.accentShapeColor}}
-                  />
-                  <span
-                    aria-hidden="true"
-                    className="pointer-events-none absolute right-6 top-8 h-12 w-12 -rotate-12 rounded-xl"
-                    style={{backgroundColor: genre.accentShapeColor}}
-                  />
-
-                  <div className="relative z-10 flex items-center justify-between">
-                    <span className="font-display text-[21px] font-extrabold tracking-tight">
-                      {genre.name}
-                    </span>
-                  </div>
-
-                  <div className="relative z-10 flex items-center justify-between text-[13.5px] font-medium opacity-80">
-                    <span>{genre.subtitle}</span>
-                    <span className="tabular-nums">{genre.count}</span>
-                  </div>
-                </button>
-              );
-            })}
-          </div>
-        </section>
-
-        {/* Catalog section */}
-        <section ref={catalogRef} className="mt-10 scroll-mt-24">
-          <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-            <div className="flex items-baseline gap-3">
+          {/* Single-row horizontal swipeable Genres */}
+          <section ref={genresRef} className="mt-4 scroll-mt-24">
+            <div className="flex items-center justify-between gap-4">
               <h2 className="font-display text-[24px] font-bold tracking-tight text-[#F5F5F5] sm:text-[28px]">
-                {catalogHeading}
+                Жанры
               </h2>
-              {(activeGenre || searchQuery) && (
+
+              <div className="hidden items-center gap-2 sm:flex">
                 <button
                   type="button"
-                  onClick={() => {
-                    setActiveGenre(null);
-                    setSearchQuery('');
-                  }}
-                  className="cursor-pointer whitespace-nowrap text-sm text-[#9A9A9A] transition-colors hover:text-[#FFE01B]"
+                  onClick={() => scrollGenresRow('left')}
+                  aria-label="Прокрутить жанры влево"
+                  className="flex h-9 w-9 cursor-pointer items-center justify-center rounded-xl border border-white/[0.08] bg-[#1A1A1A] text-[#F5F5F5] transition-colors hover:bg-[#262626] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#FFE01B]"
                 >
-                  Сбросить
+                  <ChevronLeft className="h-4 w-4" />
                 </button>
-              )}
+                <button
+                  type="button"
+                  onClick={() => scrollGenresRow('right')}
+                  aria-label="Прокрутить жанры вправо"
+                  className="flex h-9 w-9 cursor-pointer items-center justify-center rounded-xl border border-white/[0.08] bg-[#1A1A1A] text-[#F5F5F5] transition-colors hover:bg-[#262626] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#FFE01B]"
+                >
+                  <ChevronRight className="h-4 w-4" />
+                </button>
+              </div>
             </div>
 
             <div
-              className="flex w-fit max-w-full items-center gap-1 overflow-x-auto rounded-2xl border border-white/[0.07] bg-[#1A1A1A] p-1"
-              role="tablist"
-              aria-label="Фильтр каталога"
+              ref={genreScrollRef}
+              className="no-scrollbar -mx-5 mt-3 flex snap-x snap-mandatory flex-nowrap gap-3.5 overflow-x-auto px-5 py-1.5 scroll-pl-5 sm:mx-0 sm:px-1 sm:scroll-pl-1"
             >
-              {(
-                [
-                  {id: 'all', label: 'Все'},
-                  {id: 'film', label: 'Фильмы'},
-                  {id: 'series', label: 'Сериалы'},
-                  {id: 'saved', label: `Избранное (${savedIds.length})`},
-                ] as const
-              ).map((tab) => {
-                const active = mediaFilter === tab.id;
+              {GENRES.map((genre) => {
+                const isSelected =
+                  activeGenre === genre.id ||
+                  (genre.id === 'series' && mediaFilter === 'tv' && !activeGenre);
                 return (
                   <button
-                    key={tab.id}
+                    key={genre.id}
                     type="button"
-                    role="tab"
-                    aria-selected={active}
-                    onClick={() => setMediaFilter(tab.id)}
-                    className={`cursor-pointer whitespace-nowrap rounded-xl px-3.5 py-2 text-[13.5px] font-medium transition-colors duration-150 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#FFE01B] ${
-                      active
-                        ? 'bg-[#FFE01B] font-semibold text-[#0F0F0F]'
-                        : 'text-[#9A9A9A] hover:text-[#F5F5F5]'
+                    onClick={() => handleGenreClick(genre.id)}
+                    style={{
+                      backgroundColor: genre.bgColor,
+                      color: genre.textColor,
+                    }}
+                    className={`group relative flex h-[106px] w-[236px] shrink-0 snap-start cursor-pointer flex-col justify-between overflow-hidden rounded-[22px] p-5 text-left transition-transform duration-150 hover:-translate-y-0.5 focus:outline-none focus-visible:ring-2 focus-visible:ring-white sm:h-[112px] sm:w-[272px] lg:w-[292px] ${
+                      isSelected
+                        ? 'ring-2 ring-white ring-offset-2 ring-offset-[#0F0F0F]'
+                        : ''
                     }`}
                   >
-                    {tab.label}
+                    <span
+                      aria-hidden="true"
+                      className="pointer-events-none absolute -right-6 -top-6 h-28 w-28 rotate-12 rounded-3xl"
+                      style={{backgroundColor: genre.accentShapeColor}}
+                    />
+                    <span
+                      aria-hidden="true"
+                      className="pointer-events-none absolute right-6 top-8 h-12 w-12 -rotate-12 rounded-xl"
+                      style={{backgroundColor: genre.accentShapeColor}}
+                    />
+
+                    <div className="relative z-10 flex items-center justify-between">
+                      <span className="font-display text-[21px] font-extrabold tracking-tight">
+                        {genre.name}
+                      </span>
+                    </div>
+
+                    <div className="relative z-10 flex items-center justify-between text-[13.5px] font-medium opacity-80">
+                      <span>{genre.subtitle}</span>
+                    </div>
                   </button>
                 );
               })}
             </div>
-          </div>
+          </section>
 
-          {filteredMovies.length === 0 ? (
-            <div className="mt-8 flex flex-col items-center justify-center rounded-[24px] border border-white/[0.07] bg-[#1A1A1A] px-6 py-16 text-center">
-              <p className="font-display text-lg font-semibold text-[#F5F5F5]">
-                {mediaFilter === 'saved'
-                  ? 'В избранном пока пусто'
-                  : 'Ничего не нашлось'}
-              </p>
-              <p className="mt-1.5 text-sm text-[#9A9A9A]">
-                {mediaFilter === 'saved'
-                  ? 'Нажмите на значок закладки на любом фильме, чтобы вернуться к нему позже.'
-                  : 'Попробуйте изменить запрос или сбросить выбранный жанр.'}
-              </p>
-              <button
-                type="button"
-                onClick={() => {
-                  setSearchQuery('');
-                  setActiveGenre(null);
-                  setMediaFilter('all');
-                }}
-                className="mt-6 cursor-pointer rounded-2xl bg-[#2A2A2A] px-5 py-2.5 text-sm font-medium text-[#F5F5F5] transition-colors hover:bg-[#363636]"
-              >
-                Показать весь каталог
-              </button>
-            </div>
-          ) : (
-            <div className="mt-6 grid grid-cols-2 gap-x-4 gap-y-7 sm:grid-cols-3 sm:gap-x-5 lg:grid-cols-5">
-              {filteredMovies.map((movie) => {
-                const isSaved = savedIds.includes(movie.id);
-                return (
-                  <article key={movie.id} className="group flex flex-col">
-                    <div className="relative aspect-[3/4] w-full overflow-hidden rounded-[20px] bg-[#1A1A1A]">
-                      <button
-                        type="button"
-                        onClick={() => openMovie(movie, false)}
-                        className="h-full w-full cursor-pointer text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-[#FFE01B]"
-                        aria-label={`Открыть ${movie.title}`}
-                      >
-                        <PosterVisual
-                          movie={movie}
-                          className="transition-transform duration-200 ease-out group-hover:scale-[1.03]"
+          {/* Watch History row (persisted in localStorage) */}
+          {watchHistory.length > 0 && !isSearchMode && mediaFilter !== 'saved' && (
+            <section className="mt-10" aria-label="История просмотров">
+              <div className="flex items-center justify-between gap-4">
+                <h2 className="font-display inline-flex items-center gap-2 text-[20px] font-bold tracking-tight text-[#F5F5F5] sm:text-[22px]">
+                  <Clock className="h-5 w-5 text-[#FFE01B]" aria-hidden="true" />
+                  Вы смотрели
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => setWatchHistory([])}
+                  className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap text-xs text-[#8A8A8A] transition-colors hover:text-[#F5F5F5]"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  Очистить
+                </button>
+              </div>
+
+              <div className="no-scrollbar -mx-5 mt-3.5 flex snap-x snap-mandatory flex-nowrap gap-3.5 overflow-x-auto px-5 pb-1 sm:mx-0 sm:px-0">
+                {watchHistory.map((entry) => (
+                  <button
+                    key={entry.id}
+                    type="button"
+                    onClick={() => resumeHistoryItem(entry)}
+                    className="group flex w-[220px] shrink-0 snap-start cursor-pointer items-center gap-3 rounded-2xl border border-white/[0.07] bg-[#1A1A1A] p-2.5 text-left transition-colors hover:bg-[#242424] sm:w-[250px]"
+                  >
+                    <div className="h-16 w-11 shrink-0 overflow-hidden rounded-lg bg-[#111111]">
+                      {entry.posterUrl && (
+                        <img
+                          src={entry.posterUrl}
+                          alt=""
+                          referrerPolicy="no-referrer"
+                          className="h-full w-full object-cover"
                         />
-                      </button>
+                      )}
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <p className="font-display truncate text-sm font-semibold text-[#F5F5F5] group-hover:text-[#FFE01B]">
+                        {entry.title}
+                      </p>
+                      <p className="mt-0.5 truncate text-xs text-[#9A9A9A] tabular-nums">
+                        {entry.mediaType === 'tv' && entry.season && entry.episode
+                          ? `${entry.season} сезон · ${entry.episode} серия`
+                          : entry.year
+                            ? `${entry.year} · ${entry.mediaType === 'tv' ? 'Сериал' : 'Фильм'}`
+                            : entry.mediaType === 'tv'
+                              ? 'Сериал'
+                              : 'Фильм'}
+                      </p>
+                    </div>
+                  </button>
+                ))}
+              </div>
+            </section>
+          )}
 
+          {/* Main Live Catalog / Trends / Search Results */}
+          <section ref={catalogRef} className="mt-10 scroll-mt-24">
+            <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+              <div className="flex items-baseline gap-3">
+                <h2 className="font-display text-[24px] font-bold tracking-tight text-[#F5F5F5] sm:text-[28px]">
+                  {catalogHeading}
+                </h2>
+                {(activeGenre || debouncedQuery) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveGenre(null);
+                      setSearchInput('');
+                      setDebouncedQuery('');
+                    }}
+                    className="cursor-pointer whitespace-nowrap text-sm text-[#9A9A9A] transition-colors hover:text-[#FFE01B]"
+                  >
+                    Сбросить
+                  </button>
+                )}
+              </div>
+
+              <div
+                className="flex w-fit max-w-full items-center gap-1 overflow-x-auto rounded-2xl border border-white/[0.07] bg-[#1A1A1A] p-1"
+                role="tablist"
+                aria-label="Фильтр каталога"
+              >
+                {(
+                  [
+                    {id: 'all', label: 'Все'},
+                    {id: 'movie', label: 'Фильмы'},
+                    {id: 'tv', label: 'Сериалы'},
+                    {id: 'saved', label: `Избранное (${savedItems.length})`},
+                  ] as const
+                ).map((tab) => {
+                  const active = mediaFilter === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      onClick={() => setMediaFilter(tab.id)}
+                      className={`cursor-pointer whitespace-nowrap rounded-xl px-3.5 py-2 text-[13.5px] font-medium transition-colors duration-150 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#FFE01B] ${
+                        active
+                          ? 'bg-[#FFE01B] font-semibold text-[#0F0F0F]'
+                          : 'text-[#9A9A9A] hover:text-[#F5F5F5]'
+                      }`}
+                    >
+                      {tab.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {gridError ? (
+              <div className="mt-8 flex flex-col items-center justify-center rounded-[24px] border border-white/[0.07] bg-[#1A1A1A] px-6 py-16 text-center">
+                <p className="font-display text-lg font-semibold text-[#F5F5F5]">
+                  Не удалось загрузить каталог
+                </p>
+                <p className="mt-1.5 max-w-md text-sm text-[#9A9A9A]">
+                  {gridError}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (isSearchMode) {
+                      setSearchReloadToken((n) => n + 1);
+                    } else {
+                      setTrendingReloadToken((n) => n + 1);
+                    }
+                  }}
+                  className="mt-6 inline-flex cursor-pointer items-center gap-2 rounded-2xl bg-[#FFE01B] px-5 py-2.5 font-display text-sm font-bold text-[#0F0F0F] hover:bg-[#FFEB47]"
+                >
+                  <RefreshCw className="h-4 w-4" />
+                  Повторить
+                </button>
+              </div>
+            ) : isLoadingGrid ? (
+              <div className="mt-6 grid grid-cols-2 gap-x-4 gap-y-7 sm:grid-cols-3 sm:gap-x-5 lg:grid-cols-5">
+                {Array.from({length: 10}).map((_, idx) => (
+                  <div key={idx} className="animate-pulse">
+                    <div className="aspect-[2/3] w-full rounded-[20px] bg-[#1F1F1F]" />
+                    <div className="mt-3 h-4 w-3/4 rounded bg-[#1F1F1F]" />
+                    <div className="mt-1.5 h-3 w-1/2 rounded bg-[#1A1A1A]" />
+                  </div>
+                ))}
+              </div>
+            ) : displayedItems.length === 0 ? (
+              <div className="mt-8 flex flex-col items-center justify-center rounded-[24px] border border-white/[0.07] bg-[#1A1A1A] px-6 py-16 text-center">
+                <p className="font-display text-lg font-semibold text-[#F5F5F5]">
+                  {mediaFilter === 'saved'
+                    ? 'В избранном пока пусто'
+                    : 'Ничего не нашлось'}
+                </p>
+                <p className="mt-1.5 text-sm text-[#9A9A9A]">
+                  {mediaFilter === 'saved'
+                    ? 'Нажмите на значок закладки на любом фильме, чтобы вернуться к нему позже.'
+                    : 'Попробуйте изменить запрос или сбросить выбранный жанр.'}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchInput('');
+                    setDebouncedQuery('');
+                    setActiveGenre(null);
+                    setMediaFilter('all');
+                  }}
+                  className="mt-6 cursor-pointer rounded-2xl bg-[#2A2A2A] px-5 py-2.5 text-sm font-medium text-[#F5F5F5] transition-colors hover:bg-[#363636]"
+                >
+                  Показать тренды
+                </button>
+              </div>
+            ) : (
+              <>
+                <div className="mt-6 grid grid-cols-2 gap-x-4 gap-y-7 sm:grid-cols-3 sm:gap-x-5 lg:grid-cols-5">
+                  {displayedItems.map((item) => (
+                    <CatalogPosterCard
+                      key={`${item.source}-${item.id}`}
+                      item={item}
+                      isSaved={savedIdSet.has(item.id)}
+                      onOpen={(t) => openWatchPage(t)}
+                      onToggleSave={toggleSaveItem}
+                    />
+                  ))}
+                </div>
+
+                {!isSearchMode &&
+                  mediaFilter !== 'saved' &&
+                  trendingPage < trendingTotalPages && (
+                    <div className="mt-10 flex justify-center">
                       <button
                         type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          toggleSave(movie.id);
-                        }}
-                        aria-label={
-                          isSaved
-                            ? `Убрать «${movie.title}» из избранного`
-                            : `Добавить «${movie.title}» в избранное`
-                        }
-                        className={`absolute right-2.5 top-2.5 flex h-9 w-9 cursor-pointer items-center justify-center rounded-xl transition-opacity duration-150 focus:outline-none focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-[#FFE01B] ${
-                          isSaved
-                            ? 'bg-[#FFE01B] text-[#0F0F0F] opacity-100'
-                            : 'bg-[#0F0F0F]/80 text-white opacity-0 backdrop-blur-sm hover:bg-[#0F0F0F] group-hover:opacity-100'
-                        }`}
+                        onClick={handleLoadMoreTrending}
+                        disabled={trendingLoadingMore}
+                        className="cursor-pointer rounded-2xl border border-white/[0.08] bg-[#1A1A1A] px-8 py-3.5 font-display text-sm font-semibold text-[#F5F5F5] transition-colors hover:bg-[#262626] disabled:opacity-60"
                       >
-                        {isSaved ? (
-                          <BookmarkCheck className="h-4 w-4" />
-                        ) : (
-                          <Bookmark className="h-4 w-4" />
-                        )}
+                        {trendingLoadingMore
+                          ? 'Загружаем...'
+                          : 'Загрузить ещё'}
                       </button>
                     </div>
-
-                    <button
-                      type="button"
-                      onClick={() => openMovie(movie, false)}
-                      className="mt-3 cursor-pointer text-left focus:outline-none"
-                    >
-                      <h3 className="font-display truncate text-[15.5px] font-semibold text-[#F5F5F5] transition-colors group-hover:text-[#FFE01B]">
-                        {movie.title}
-                      </h3>
-                      <div className="mt-0.5 flex items-center gap-1.5 text-[13px] text-[#9A9A9A]">
-                        <span className="font-medium text-[#FFE01B] tabular-nums">
-                          {movie.rating}
-                        </span>
-                        <span aria-hidden="true">·</span>
-                        <span className="tabular-nums">{movie.year}</span>
-                        <span aria-hidden="true">·</span>
-                        <span className="truncate">{movie.genreLabel}</span>
-                      </div>
-                    </button>
-                  </article>
-                );
-              })}
-            </div>
-          )}
-        </section>
-
-        {/* Quiet editorial spotlight banner — clean stacked card on mobile */}
-        <section
-          aria-label="Выбор редакции"
-          className="mt-16 overflow-hidden rounded-[26px] border border-white/[0.07] bg-[#1A1A1A]"
-        >
-          <div className="grid grid-cols-1 items-stretch md:grid-cols-[1.15fr_0.85fr]">
-            <div className="relative order-1 aspect-[16/10] w-full overflow-hidden bg-[#141414] md:order-2 md:aspect-auto md:min-h-[320px]">
-              <PosterVisual movie={spotlightMovie} className="h-full w-full" />
-              <div
-                aria-hidden="true"
-                className="pointer-events-none absolute inset-x-0 bottom-0 h-14 md:hidden"
-                style={{
-                  background:
-                    'linear-gradient(180deg, transparent 0%, #1A1A1A 100%)',
-                }}
-              />
-              <div
-                aria-hidden="true"
-                className="pointer-events-none absolute inset-y-0 left-0 hidden w-28 md:block"
-                style={{
-                  background:
-                    'linear-gradient(90deg, #1A1A1A 0%, rgba(26,26,26,0.2) 55%, transparent 100%)',
-                }}
-              />
-            </div>
-
-            <div className="order-2 flex flex-col justify-center px-6 pb-8 pt-2 sm:px-9 md:order-1 md:p-11">
-              <p className="text-[13px] font-medium text-[#FFE01B]">
-                Выбор редакции
-              </p>
-              <h2
-                className="font-display mt-2 text-2xl font-bold tracking-tight text-[#F5F5F5] sm:text-3xl"
-                style={{textWrap: 'balance'}}
-              >
-                {spotlightMovie.title}
-              </h2>
-              <p className="mt-3 max-w-lg text-[15px] leading-relaxed text-[#A8A8A8]">
-                {spotlightMovie.description}
-              </p>
-              <div className="mt-3 flex flex-wrap items-center gap-2 text-sm text-[#888888]">
-                <span className="tabular-nums">{spotlightMovie.year}</span>
-                <span aria-hidden="true">·</span>
-                <span>{spotlightMovie.country}</span>
-                <span aria-hidden="true">·</span>
-                <span>{spotlightMovie.duration}</span>
-              </div>
-
-              <div className="mt-7 flex flex-col gap-3 sm:flex-row">
-                <button
-                  type="button"
-                  onClick={() => openMovie(spotlightMovie, true)}
-                  className="flex cursor-pointer items-center justify-center gap-2 whitespace-nowrap rounded-2xl bg-[#FFE01B] px-6 py-3 font-display text-[14.5px] font-bold text-[#0F0F0F] transition-colors duration-150 hover:bg-[#FFEB47]"
-                >
-                  <Play className="h-4 w-4 fill-current" />
-                  Смотреть
-                </button>
-                <button
-                  type="button"
-                  onClick={() => openMovie(spotlightMovie, false)}
-                  className="cursor-pointer whitespace-nowrap rounded-2xl bg-[#2A2A2A] px-6 py-3 font-display text-[14.5px] font-semibold text-[#F5F5F5] transition-colors duration-150 hover:bg-[#353535]"
-                >
-                  Подробнее
-                </button>
-              </div>
-            </div>
-          </div>
-        </section>
-      </main>
+                  )}
+              </>
+            )}
+          </section>
+        </main>
       )}
 
       <SiteFooter
@@ -700,13 +1036,29 @@ export default function App() {
                 type="button"
                 onClick={() => {
                   setMenuOpen(false);
-                  setMediaFilter('all');
+                  setMediaFilter('movie');
                   setActiveGenre(null);
+                  setSearchInput('');
+                  setDebouncedQuery('');
                   scrollToCatalog();
                 }}
                 className="cursor-pointer rounded-xl px-3.5 py-2.5 text-left text-[15px] font-medium text-[#E6E6E6] transition-colors hover:bg-[#242424]"
               >
-                Все фильмы и сериалы
+                Фильмы
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMenuOpen(false);
+                  setMediaFilter('tv');
+                  setActiveGenre(null);
+                  setSearchInput('');
+                  setDebouncedQuery('');
+                  scrollToCatalog();
+                }}
+                className="cursor-pointer rounded-xl px-3.5 py-2.5 text-left text-[15px] font-medium text-[#E6E6E6] transition-colors hover:bg-[#242424]"
+              >
+                Сериалы
               </button>
               <button
                 type="button"
@@ -720,7 +1072,7 @@ export default function App() {
               >
                 <span>Избранное</span>
                 <span className="text-sm text-[#9A9A9A] tabular-nums">
-                  {savedIds.length}
+                  {savedItems.length}
                 </span>
               </button>
             </nav>
@@ -755,15 +1107,6 @@ export default function App() {
           </div>
         </div>
       )}
-
-      {/* Movie detail & interactive player modal */}
-      <MovieModal
-        movie={selectedMovie}
-        startPlaying={startInPlayer}
-        isSaved={selectedMovie ? savedIds.includes(selectedMovie.id) : false}
-        onToggleSave={toggleSave}
-        onClose={() => setSelectedMovie(null)}
-      />
 
       {/* Sign in modal */}
       <AuthModal
