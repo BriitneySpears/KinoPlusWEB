@@ -1,0 +1,6 @@
+{
+  "name": "Кино Плюс",
+  "description": "Онлайн-кинотеатр с фильмами, сериалами и спокойным минималистичным интерфейсом.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
