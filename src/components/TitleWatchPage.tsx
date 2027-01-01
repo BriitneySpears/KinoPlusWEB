@@ -7,6 +7,7 @@ import {
   type CatalogTitle,
   type SeasonEntry,
 } from '../lib/kinoApi';
+import {syncItemsToCatalogCache} from '../lib/supabaseClient';
 import {VibixPlayer} from './VibixPlayer';
 
 interface TitleWatchPageProps {
@@ -96,7 +97,9 @@ export function TitleWatchPage({
           setVoiceovers(enriched.voiceovers);
         }
 
-        // Fetch seasons/episodes/voiceovers via /api/kino/ext/meta
+        // Fetch seasons/episodes/voiceovers via ikino.plus ext/meta
+        let nextSeasons = enriched.seasons;
+        let nextVoiceovers = enriched.voiceovers;
         if (enriched.kpId || enriched.imdbId) {
           const meta = await fetchVibixMeta(
             enriched.kpId,
@@ -106,6 +109,7 @@ export function TitleWatchPage({
           ).catch(() => null);
           if (active && meta?.found) {
             if (meta.seasons.length > 0) {
+              nextSeasons = meta.seasons;
               setSeasons(meta.seasons);
               setSelectedSeason((prev) =>
                 meta.seasons.some((s) => s.season === prev)
@@ -114,9 +118,20 @@ export function TitleWatchPage({
               );
             }
             if (meta.voiceovers.length > 0) {
+              nextVoiceovers = meta.voiceovers;
               setVoiceovers(meta.voiceovers);
             }
           }
+        }
+
+        if (active) {
+          syncItemsToCatalogCache([
+            {
+              ...enriched,
+              seasons: nextSeasons,
+              voiceovers: nextVoiceovers,
+            },
+          ]);
         }
       } finally {
         if (active) setDetailsLoading(false);

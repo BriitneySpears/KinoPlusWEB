@@ -79,22 +79,49 @@ export function SiteFooter({
       return '';
     }
   });
+  const [submitting, setSubmitting] = useState(false);
   const [socialNotice, setSocialNotice] = useState('');
 
-  const handleSubscribe = (e: FormEvent) => {
+  const handleSubscribe = async (e: FormEvent) => {
     e.preventDefault();
-    const cleaned = email.trim();
-    if (!cleaned || !cleaned.includes('@') || !cleaned.includes('.')) {
+    const cleaned = email.trim().toLowerCase();
+    if (!cleaned || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(cleaned)) {
       setError('Пожалуйста, введите корректную почту');
       return;
     }
+
     setError('');
-    setSubscribedEmail(cleaned);
-    setEmail('');
+    setSubmitting(true);
     try {
-      localStorage.setItem(STORAGE_SUBSCRIBED_KEY, cleaned);
+      const res = await fetch('/api/newsletter/subscribe', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({email: cleaned}),
+      });
+
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        setError('Подписка заработает после публикации сайта на Vercel.');
+        return;
+      }
+
+      const payload = (await res.json()) as {ok?: boolean; error?: string};
+      if (!res.ok || !payload.ok) {
+        setError(payload.error || 'Не удалось оформить подписку. Попробуйте позже.');
+        return;
+      }
+
+      setSubscribedEmail(cleaned);
+      setEmail('');
+      try {
+        localStorage.setItem(STORAGE_SUBSCRIBED_KEY, cleaned);
+      } catch {
+        // Ignore storage errors
+      }
     } catch {
-      // Ignore storage errors
+      setError('Нет связи с сервером. Попробуйте ещё раз позже.');
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -173,9 +200,10 @@ export function SiteFooter({
 
                 <button
                   type="submit"
-                  className="h-[50px] shrink-0 cursor-pointer whitespace-nowrap rounded-xl bg-[#1F1F1F] px-7 font-display text-[15px] font-bold text-white transition-colors duration-150 hover:bg-[#0F0F0F] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#0F0F0F]"
+                  disabled={submitting}
+                  className="h-[50px] shrink-0 cursor-pointer whitespace-nowrap rounded-xl bg-[#1F1F1F] px-7 font-display text-[15px] font-bold text-white transition-colors duration-150 hover:bg-[#0F0F0F] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#0F0F0F] disabled:cursor-default disabled:opacity-70"
                 >
-                  Подписаться
+                  {submitting ? 'Подписываем...' : 'Подписаться'}
                 </button>
               </form>
             )}

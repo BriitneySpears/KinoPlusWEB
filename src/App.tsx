@@ -4,6 +4,7 @@ import {
   ChevronRight,
   Clock,
   LogOut,
+  Mail,
   Menu,
   RefreshCw,
   Search,
@@ -17,6 +18,8 @@ import {TitleWatchPage} from './components/TitleWatchPage';
 import {AuthModal} from './components/AuthModal';
 import {SiteFooter} from './components/SiteFooter';
 import {InfoPageView} from './components/InfoPageView';
+import {NewsletterAdminPage} from './components/NewsletterAdminPage';
+import {UnsubscribePage} from './components/UnsubscribePage';
 import {INFO_PAGE_ORDER, type InfoPageId} from './data/legalPages';
 import {GENRES, type GenreId} from './data/catalog';
 import {
@@ -28,28 +31,67 @@ import {
   type CatalogTitle,
   type WatchHistoryItem,
 } from './lib/kinoApi';
+import {
+  clearUserWatchHistory,
+  deleteUserFavorite,
+  fetchCachedItemById,
+  fetchCachedTrending,
+  loadOrCreateProfile,
+  loadUserFavorites,
+  loadUserWatchHistory,
+  searchCachedCatalog,
+  supabase,
+  syncItemsToCatalogCache,
+  upsertUserFavorite,
+  upsertUserWatchHistory,
+} from './lib/supabaseClient';
 
 type MediaFilter = 'all' | 'movie' | 'tv' | 'saved';
 
 interface UserProfile {
+  id: string;
   name: string;
   email: string;
 }
 
 const STORAGE_SAVED_KEY = 'kinoplus_saved_titles_v2';
 const STORAGE_HISTORY_KEY = 'kinoplus_watch_history_v1';
-const STORAGE_USER_KEY = 'kinoplus_user';
 const MAX_HISTORY_ITEMS = 16;
+const TRENDING_CACHE_TTL_MS = 30 * 60 * 1000;
 
 function parseHashRoute(): {
   infoPage: InfoPageId | null;
   watch: {source: 'vibix' | 'metadata'; id: string} | null;
+  admin: boolean;
+  unsubscribeToken: string | null;
 } {
-  const clean = window.location.hash.replace(/^#\/?/, '').trim();
-  if (!clean) return {infoPage: null, watch: null};
+  const rawHash = window.location.hash.replace(/^#\/?/, '').trim();
+  const [pathPart, queryPart = ''] = rawHash.split('?');
+  const clean = pathPart.trim();
+
+  if (!clean) {
+    return {infoPage: null, watch: null, admin: false, unsubscribeToken: null};
+  }
+
+  if (clean === 'admin') {
+    return {infoPage: null, watch: null, admin: true, unsubscribeToken: null};
+  }
+
+  if (clean === 'unsubscribe') {
+    const token =
+      new URLSearchParams(queryPart).get('token')?.trim() ||
+      new URLSearchParams(window.location.search).get('token')?.trim() ||
+      '';
+    return {infoPage: null, watch: null, admin: false, unsubscribeToken: token};
+  }
 
   if (INFO_PAGE_ORDER.includes(clean as InfoPageId)) {
-    return {infoPage: clean as InfoPageId, watch: null};
+    return {
+      infoPage: clean as InfoPageId,
+      watch: null,
+      admin: false,
+      unsubscribeToken: null,
+    };
   }
 
   const watchMatch = /^watch\/(vibix|metadata)\/([a-zA-Z0-9_-]{1,64})$/.exec(clean);
@@ -60,10 +102,12 @@ function parseHashRoute(): {
         source: watchMatch[1] as 'vibix' | 'metadata',
         id: watchMatch[2],
       },
+      admin: false,
+      unsubscribeToken: null,
     };
   }
 
-  return {infoPage: null, watch: null};
+  return {infoPage: null, watch: null, admin: false, unsubscribeToken: null};
 }
 
 function readJsonStorage<T>(key: string, fallback: T): T {
@@ -100,6 +144,12 @@ export default function App() {
   const [activeInfoPage, setActiveInfoPage] = useState<InfoPageId | null>(
     () => parseHashRoute().infoPage
   );
+  const [activeAdminPage, setActiveAdminPage] = useState<boolean>(
+    () => parseHashRoute().admin
+  );
+  const [unsubscribeToken, setUnsubscribeToken] = useState<string | null>(
+    () => parseHashRoute().unsubscribeToken
+  );
   const [activeTitle, setActiveTitle] = useState<CatalogTitle | null>(null);
   const [activeResume, setActiveResume] = useState<{
     season?: number;
@@ -112,15 +162,21 @@ export default function App() {
   const [watchHistory, setWatchHistory] = useState<WatchHistoryItem[]>(() =>
     readJsonStorage<WatchHistoryItem[]>(STORAGE_HISTORY_KEY, [])
   );
-  const [user, setUser] = useState<UserProfile | null>(() =>
-    readJsonStorage<UserProfile | null>(STORAGE_USER_KEY, null)
-  );
+  const [user, setUser] = useState<UserProfile | null>(null);
 
   const catalogRef = useRef<HTMLElement>(null);
   const genresRef = useRef<HTMLElement>(null);
   const genreScrollRef = useRef<HTMLDivElement>(null);
+  const savedItemsRef = useRef<CatalogTitle[]>(savedItems);
+  const watchHistoryRef = useRef<WatchHistoryItem[]>(watchHistory);
+  const syncedUserIdRef = useRef<string | null>(null);
+  const userRef = useRef<UserProfile | null>(null);
 
-  // Persist favorites, watch history, and profile
+  savedItemsRef.current = savedItems;
+  watchHistoryRef.current = watchHistory;
+  userRef.current = user;
+
+  // Persist favorites and watch history locally as fast offline cache
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_SAVED_KEY, JSON.stringify(savedItems));
@@ -137,17 +193,83 @@ export default function App() {
     }
   }, [watchHistory]);
 
+  // Supabase Auth session listener & cross-device profile/favorites/history sync
   useEffect(() => {
-    try {
-      if (user) {
-        localStorage.setItem(STORAGE_USER_KEY, JSON.stringify(user));
-      } else {
-        localStorage.removeItem(STORAGE_USER_KEY);
+    if (!supabase) return;
+    let active = true;
+
+    const hydrateUser = async (
+      authUser: {id: string; email?: string | null; user_metadata?: Record<string, unknown>} | null
+    ) => {
+      if (!authUser || !authUser.email) {
+        syncedUserIdRef.current = null;
+        if (active) setUser(null);
+        return;
       }
-    } catch {
-      // Ignore storage quota issues
-    }
-  }, [user]);
+
+      const email = authUser.email;
+      const fallbackName =
+        typeof authUser.user_metadata?.display_name === 'string'
+          ? authUser.user_metadata.display_name
+          : '';
+      const displayName = await loadOrCreateProfile(authUser.id, email, fallbackName);
+      if (!active) return;
+      setUser({id: authUser.id, email, name: displayName});
+
+      if (syncedUserIdRef.current === authUser.id) return;
+      syncedUserIdRef.current = authUser.id;
+
+      const [remoteFavs, remoteHistory] = await Promise.all([
+        loadUserFavorites(authUser.id),
+        loadUserWatchHistory(authUser.id),
+      ]);
+      if (!active) return;
+
+      // Merge remote + local favorites and push local-only entries to Supabase
+      const localFavs = savedItemsRef.current;
+      const remoteFavIds = new Set(remoteFavs.map((i) => i.id));
+      const localOnlyFavs = localFavs.filter((i) => !remoteFavIds.has(i.id));
+      const mergedFavs = [...remoteFavs, ...localOnlyFavs];
+      setSavedItems(mergedFavs);
+      if (localOnlyFavs.length > 0) {
+        void Promise.all(localOnlyFavs.map((i) => upsertUserFavorite(authUser.id, i)));
+      }
+
+      // Merge remote + local watch history by newest watchedAt
+      const historyMap = new Map<string, WatchHistoryItem>();
+      for (const entry of remoteHistory) historyMap.set(entry.id, entry);
+      const localOnlyHistory: WatchHistoryItem[] = [];
+      for (const entry of watchHistoryRef.current) {
+        const existing = historyMap.get(entry.id);
+        if (!existing || entry.watchedAt > existing.watchedAt) {
+          historyMap.set(entry.id, entry);
+          localOnlyHistory.push(entry);
+        }
+      }
+      const mergedHistory = Array.from(historyMap.values())
+        .sort((a, b) => b.watchedAt - a.watchedAt)
+        .slice(0, MAX_HISTORY_ITEMS);
+      setWatchHistory(mergedHistory);
+      if (localOnlyHistory.length > 0) {
+        void Promise.all(
+          localOnlyHistory.map((e) => upsertUserWatchHistory(authUser.id, e))
+        );
+      }
+    };
+
+    void supabase.auth.getSession().then(({data}) => {
+      void hydrateUser(data.session?.user ?? null);
+    });
+
+    const {data: sub} = supabase.auth.onAuthStateChange((_event, session) => {
+      void hydrateUser(session?.user ?? null);
+    });
+
+    return () => {
+      active = false;
+      sub.subscription.unsubscribe();
+    };
+  }, []);
 
   // Debounce live search by 300ms
   useEffect(() => {
@@ -157,7 +279,7 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [searchInput]);
 
-  // Load trending showcase from open /api/kino/metadata/trending
+  // Load trending showcase: instant read from Supabase catalog_cache, refresh from ikino.plus if empty/stale
   useEffect(() => {
     const apiType =
       mediaFilter === 'movie'
@@ -170,21 +292,53 @@ export default function App() {
     let active = true;
 
     const load = async () => {
-      setTrendingLoading(true);
       setTrendingError(null);
+      setTrendingLoading(true);
+
+      let showedCache = false;
+      let cacheFresh = false;
+      try {
+        const cached = await fetchCachedTrending(apiType, 20);
+        if (!active) return;
+        if (cached.items.length > 0) {
+          showedCache = true;
+          setTrendingItems(cached.items);
+          setTrendingPage(1);
+          setTrendingTotalPages(2);
+          setTrendingLoading(false);
+          if (cached.updatedAt) {
+            const age = Date.now() - Date.parse(cached.updatedAt);
+            cacheFresh = Number.isFinite(age) && age < TRENDING_CACHE_TTL_MS;
+          }
+        }
+      } catch {
+        // Proceed to live fetch
+      }
+
+      if (cacheFresh && trendingReloadToken === 0) {
+        return;
+      }
+
       try {
         const res = await fetchTrending(apiType, 1, controller.signal);
         if (!active) return;
         setTrendingItems(res.items);
         setTrendingPage(res.page);
         setTrendingTotalPages(res.totalPages);
+        syncItemsToCatalogCache(res.items, {
+          isTrending: true,
+          trendingCategory: apiType,
+          baseRank: 0,
+        });
       } catch (err) {
         if (!active || controller.signal.aborted) return;
-        setTrendingError(
-          err instanceof Error
-            ? err.message
-            : 'Не удалось загрузить тренды. Попробуйте позже.'
-        );
+        if (!showedCache) {
+          setTrendingError(
+            err instanceof Error
+              ? err.message
+              : 'Не удалось загрузить тренды. Попробуйте позже.'
+          );
+        }
       } finally {
         if (active) setTrendingLoading(false);
       }
@@ -206,6 +360,7 @@ export default function App() {
         : mediaFilter === 'tv'
           ? 'tv'
           : 'all';
+    const currentLen = trendingItems.length;
 
     setTrendingLoadingMore(true);
     try {
@@ -217,6 +372,11 @@ export default function App() {
       });
       setTrendingPage(res.page);
       setTrendingTotalPages(res.totalPages);
+      syncItemsToCatalogCache(res.items, {
+        isTrending: true,
+        trendingCategory: apiType,
+        baseRank: currentLen,
+      });
     } catch {
       // Keep existing items visible
     } finally {
@@ -224,7 +384,7 @@ export default function App() {
     }
   };
 
-  // Live search via /api/kino/ext/search (with fallback to metadata/search)
+  // Live search via ikino.plus with instant Supabase catalog_cache matches
   const effectiveSearchQuery = useCallback(() => {
     if (debouncedQuery.length >= 2) return debouncedQuery;
     if (activeGenre) {
@@ -249,6 +409,20 @@ export default function App() {
     const runSearch = async () => {
       setSearchLoading(true);
       setSearchError(null);
+      let showedCache = false;
+
+      try {
+        const cached = await searchCachedCatalog(activeQueryString, 24);
+        if (!active) return;
+        if (cached.length > 0) {
+          showedCache = true;
+          setSearchResults(cached);
+          setSearchLoading(false);
+        }
+      } catch {
+        // Proceed to live search
+      }
+
       try {
         let items = await searchVibixCatalog(
           activeQueryString,
@@ -265,9 +439,11 @@ export default function App() {
         }
         if (!active) return;
         setSearchResults(items);
+        if (items.length > 0) {
+          syncItemsToCatalogCache(items);
+        }
       } catch (err) {
         if (!active || controller.signal.aborted) return;
-        // Try metadata search fallback if ext/search timed out or failed
         try {
           const fallbackItems = await searchMetadataCatalog(
             activeQueryString,
@@ -277,13 +453,18 @@ export default function App() {
           );
           if (!active) return;
           setSearchResults(fallbackItems);
+          if (fallbackItems.length > 0) {
+            syncItemsToCatalogCache(fallbackItems);
+          }
         } catch {
           if (!active) return;
-          setSearchError(
-            err instanceof Error
-              ? err.message
-              : 'Не удалось выполнить поиск. Попробуйте ещё раз.'
-          );
+          if (!showedCache) {
+            setSearchError(
+              err instanceof Error
+                ? err.message
+                : 'Не удалось выполнить поиск. Попробуйте ещё раз.'
+            );
+          }
         }
       } finally {
         if (active) setSearchLoading(false);
@@ -297,15 +478,15 @@ export default function App() {
     };
   }, [activeQueryString, searchReloadToken]);
 
-  // Restore direct #/watch/... or #/terms hash on load / back / forward
+  // Restore direct #/watch/... or #/terms or #/admin or #/unsubscribe hash on load / back / forward
   const restoreWatchFromHash = useCallback(
     async (source: 'vibix' | 'metadata', id: string) => {
-      const fromSaved = savedItems.find((i) => i.id === id);
+      const fromSaved = savedItemsRef.current.find((i) => i.id === id);
       if (fromSaved) {
         setActiveTitle(fromSaved);
         return;
       }
-      const fromHistory = watchHistory.find((h) => h.id === id);
+      const fromHistory = watchHistoryRef.current.find((h) => h.id === id);
       if (fromHistory) {
         setActiveResume({
           season: fromHistory.season,
@@ -332,23 +513,34 @@ export default function App() {
           voiceovers: [],
         });
       }
+
+      const cached = await fetchCachedItemById(id).catch(() => null);
+      if (cached) {
+        setActiveTitle(cached);
+      }
+
       try {
         const fetched =
           source === 'vibix'
             ? await fetchVibixItem(id)
             : await fetchMetadataItem(id);
-        if (fetched) setActiveTitle(fetched);
+        if (fetched) {
+          setActiveTitle(fetched);
+          syncItemsToCatalogCache([fetched]);
+        }
       } catch {
         // Ignore if unreachable
       }
     },
-    [savedItems, watchHistory]
+    []
   );
 
   useEffect(() => {
     const syncRoute = () => {
       const route = parseHashRoute();
       setActiveInfoPage(route.infoPage);
+      setActiveAdminPage(route.admin);
+      setUnsubscribeToken(route.unsubscribeToken);
       if (route.watch) {
         void restoreWatchFromHash(route.watch.source, route.watch.id);
       } else {
@@ -359,7 +551,7 @@ export default function App() {
     syncRoute();
     window.addEventListener('hashchange', syncRoute);
     return () => window.removeEventListener('hashchange', syncRoute);
-  }, []);
+  }, [restoreWatchFromHash]);
 
   const clearHash = () => {
     if (window.location.hash) {
@@ -374,8 +566,20 @@ export default function App() {
   const openInfoPage = (id: InfoPageId) => {
     setMenuOpen(false);
     setActiveTitle(null);
+    setActiveAdminPage(false);
+    setUnsubscribeToken(null);
     setActiveInfoPage(id);
     window.location.hash = `#/${id}`;
+    window.scrollTo({top: 0, behavior: 'smooth'});
+  };
+
+  const openAdminPage = () => {
+    setMenuOpen(false);
+    setActiveTitle(null);
+    setActiveInfoPage(null);
+    setUnsubscribeToken(null);
+    setActiveAdminPage(true);
+    window.location.hash = '#/admin';
     window.scrollTo({top: 0, behavior: 'smooth'});
   };
 
@@ -385,6 +589,8 @@ export default function App() {
   ) => {
     setMenuOpen(false);
     setActiveInfoPage(null);
+    setActiveAdminPage(false);
+    setUnsubscribeToken(null);
     setActiveResume(resume ?? {});
     setActiveTitle(item);
     window.location.hash = `#/watch/${item.source}/${encodeURIComponent(item.id)}`;
@@ -420,6 +626,8 @@ export default function App() {
   const leaveOverlayPages = (afterLeave?: () => void) => {
     clearHash();
     setActiveInfoPage(null);
+    setActiveAdminPage(false);
+    setUnsubscribeToken(null);
     setActiveTitle(null);
     if (afterLeave) {
       window.setTimeout(afterLeave, 40);
@@ -427,32 +635,43 @@ export default function App() {
   };
 
   const toggleSaveItem = (item: CatalogTitle) => {
+    const exists = savedItemsRef.current.some((s) => s.id === item.id);
     setSavedItems((prev) =>
-      prev.some((s) => s.id === item.id)
-        ? prev.filter((s) => s.id !== item.id)
-        : [item, ...prev]
+      exists ? prev.filter((s) => s.id !== item.id) : [item, ...prev]
     );
+    const currentUser = userRef.current;
+    if (currentUser) {
+      if (exists) {
+        void deleteUserFavorite(currentUser.id, item.id);
+      } else {
+        void upsertUserFavorite(currentUser.id, item);
+      }
+    }
   };
 
   const recordHistory = useCallback(
     (item: CatalogTitle, season?: number, episode?: number) => {
+      const nextEntry: WatchHistoryItem = {
+        id: item.id,
+        source: item.source,
+        mediaType: item.mediaType,
+        title: item.title,
+        year: item.year,
+        posterUrl: item.posterUrl,
+        kpId: item.kpId,
+        imdbId: item.imdbId,
+        season,
+        episode,
+        watchedAt: Date.now(),
+      };
       setWatchHistory((prev) => {
-        const nextEntry: WatchHistoryItem = {
-          id: item.id,
-          source: item.source,
-          mediaType: item.mediaType,
-          title: item.title,
-          year: item.year,
-          posterUrl: item.posterUrl,
-          kpId: item.kpId,
-          imdbId: item.imdbId,
-          season,
-          episode,
-          watchedAt: Date.now(),
-        };
         const filtered = prev.filter((h) => h.id !== item.id);
         return [nextEntry, ...filtered].slice(0, MAX_HISTORY_ITEMS);
       });
+      const currentUser = userRef.current;
+      if (currentUser) {
+        void upsertUserWatchHistory(currentUser.id, nextEntry);
+      }
     },
     []
   );
@@ -506,7 +725,10 @@ export default function App() {
 
   const handleSearchChange = (value: string) => {
     setSearchInput(value);
-    if (value.trim().length > 0 && (activeInfoPage || activeTitle)) {
+    if (
+      value.trim().length > 0 &&
+      (activeInfoPage || activeTitle || activeAdminPage || unsubscribeToken !== null)
+    ) {
       leaveOverlayPages();
     }
     if (value.trim().length >= 2) {
@@ -655,12 +877,27 @@ export default function App() {
         </div>
       </header>
 
-      {/* Main content switcher: Legal Page | Watch Page | Live Catalog */}
+      {/* Main content switcher: Legal Page | Unsubscribe | Admin | Watch Page | Live Catalog */}
       {activeInfoPage ? (
         <main className="min-h-[65vh]">
           <InfoPageView
             pageId={activeInfoPage}
             onBackToCatalog={resetToHome}
+          />
+        </main>
+      ) : unsubscribeToken !== null ? (
+        <main className="min-h-[65vh]">
+          <UnsubscribePage
+            token={unsubscribeToken}
+            onBack={resetToHome}
+          />
+        </main>
+      ) : activeAdminPage ? (
+        <main className="min-h-[65vh]">
+          <NewsletterAdminPage
+            userEmail={user?.email ?? null}
+            onBack={resetToHome}
+            onOpenAuth={() => setAuthOpen(true)}
           />
         </main>
       ) : activeTitle ? (
@@ -765,7 +1002,12 @@ export default function App() {
                 </h2>
                 <button
                   type="button"
-                  onClick={() => setWatchHistory([])}
+                  onClick={() => {
+                    setWatchHistory([]);
+                    if (user) {
+                      void clearUserWatchHistory(user.id);
+                    }
+                  }}
                   className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap text-xs text-[#8A8A8A] transition-colors hover:text-[#F5F5F5]"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
@@ -1075,6 +1317,16 @@ export default function App() {
                   {savedItems.length}
                 </span>
               </button>
+              {user && (
+                <button
+                  type="button"
+                  onClick={openAdminPage}
+                  className="flex cursor-pointer items-center gap-2.5 rounded-xl px-3.5 py-2.5 text-left text-[15px] font-medium text-[#E6E6E6] transition-colors hover:bg-[#242424]"
+                >
+                  <Mail className="h-4 w-4 text-[#FFE01B]" aria-hidden="true" />
+                  Рассылка
+                </button>
+              )}
             </nav>
 
             <div className="mt-auto pt-6">
@@ -1082,8 +1334,10 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => {
+                    syncedUserIdRef.current = null;
                     setUser(null);
                     setMenuOpen(false);
+                    void supabase?.auth.signOut();
                   }}
                   className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-2xl bg-[#242424] px-4 py-3 text-sm font-medium text-[#E6E6E6] transition-colors hover:bg-[#303030]"
                 >
@@ -1112,7 +1366,6 @@ export default function App() {
       <AuthModal
         isOpen={authOpen}
         onClose={() => setAuthOpen(false)}
-        onSignIn={setUser}
       />
     </div>
   );
