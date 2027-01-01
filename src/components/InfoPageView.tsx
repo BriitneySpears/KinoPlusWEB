@@ -43,6 +43,7 @@ export function InfoPageView({pageId, onBackToCatalog}: InfoPageViewProps) {
   const [contactTopic, setContactTopic] = useState('Поддержка пользователей');
   const [contactMessage, setContactMessage] = useState('');
   const [contactError, setContactError] = useState('');
+  const [contactSending, setContactSending] = useState(false);
   const [contactSent, setContactSent] = useState(false);
 
   const saveCookies = (next: CookiePrefs) => {
@@ -56,21 +57,56 @@ export function InfoPageView({pageId, onBackToCatalog}: InfoPageViewProps) {
     window.setTimeout(() => setCookiesSaved(false), 2600);
   };
 
-  const handleContactSubmit = (e: FormEvent) => {
+  const handleContactSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!contactEmail.trim() || !contactEmail.includes('@')) {
+    const cleanedEmail = contactEmail.trim().toLowerCase();
+    const cleanedMessage = contactMessage.trim();
+    if (!cleanedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(cleanedEmail)) {
       setContactError('Укажите корректный адрес электронной почты');
       return;
     }
-    if (contactMessage.trim().length < 10) {
+    if (cleanedMessage.length < 10) {
       setContactError('Напишите сообщение хотя бы из нескольких слов');
       return;
     }
+
     setContactError('');
-    setContactSent(true);
-    setContactName('');
-    setContactEmail('');
-    setContactMessage('');
+    setContactSending(true);
+    try {
+      const res = await fetch('/api/contact/send', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          name: contactName.trim(),
+          email: cleanedEmail,
+          topic: contactTopic,
+          message: cleanedMessage,
+        }),
+      });
+
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        setContactError('Отправка сообщений работает после публикации сайта на Vercel.');
+        return;
+      }
+
+      const payload = (await res.json()) as {ok?: boolean; error?: string};
+      if (!res.ok || !payload.ok) {
+        setContactError(
+          payload.error || 'Не удалось отправить сообщение. Попробуйте позже.'
+        );
+        return;
+      }
+
+      setContactSent(true);
+      setContactName('');
+      setContactEmail('');
+      setContactMessage('');
+    } catch {
+      setContactError('Нет связи с сервером. Попробуйте ещё раз позже.');
+    } finally {
+      setContactSending(false);
+    }
   };
 
   return (
@@ -282,8 +318,8 @@ export function InfoPageView({pageId, onBackToCatalog}: InfoPageViewProps) {
                     Сообщение отправлено
                   </p>
                   <p className="text-sm text-[#C2C2C2]">
-                    Спасибо за обращение! В демонстрационной версии письмо
-                    зафиксировано локально.
+                    Спасибо за обращение! Мы получили ваше письмо и ответим на
+                    указанную почту.
                   </p>
                   <button
                     type="button"
@@ -364,9 +400,10 @@ export function InfoPageView({pageId, onBackToCatalog}: InfoPageViewProps) {
 
                   <button
                     type="submit"
-                    className="mt-1 w-fit cursor-pointer rounded-xl bg-[#FFE01B] px-6 py-3 font-display text-[15px] font-bold text-[#0F0F0F] transition-colors hover:bg-[#FFEB47]"
+                    disabled={contactSending}
+                    className="mt-1 w-fit cursor-pointer rounded-xl bg-[#FFE01B] px-6 py-3 font-display text-[15px] font-bold text-[#0F0F0F] transition-colors hover:bg-[#FFEB47] disabled:cursor-default disabled:opacity-70"
                   >
-                    Отправить сообщение
+                    {contactSending ? 'Отправляем...' : 'Отправить сообщение'}
                   </button>
                 </form>
               )}

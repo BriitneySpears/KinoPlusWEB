@@ -894,9 +894,11 @@ export default function App() {
           <TitleWatchPage
             initialItem={activeTitle}
             isSaved={savedIdSet.has(activeTitle.id)}
+            savedIdSet={savedIdSet}
             initialSeason={activeResume.season}
             initialEpisode={activeResume.episode}
             onBack={() => leaveOverlayPages()}
+            onOpenTitle={(t) => openWatchPage(t)}
             onToggleSave={toggleSaveItem}
             onRecordHistory={recordHistory}
           />

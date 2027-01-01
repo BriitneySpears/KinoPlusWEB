@@ -2,20 +2,30 @@ import {useEffect, useMemo, useState} from 'react';
 import {ArrowLeft, Bookmark, BookmarkCheck, Film, Loader2} from 'lucide-react';
 import {
   fetchMetadataItem,
+  fetchTrending,
   fetchVibixItem,
   fetchVibixMeta,
+  searchMetadataCatalog,
+  searchVibixCatalog,
   type CatalogTitle,
   type SeasonEntry,
 } from '../lib/kinoApi';
-import {syncItemsToCatalogCache} from '../lib/supabaseClient';
+import {
+  fetchCachedTrending,
+  searchCachedCatalog,
+  syncItemsToCatalogCache,
+} from '../lib/supabaseClient';
+import {CatalogPosterCard} from './CatalogPosterCard';
 import {VibixPlayer} from './VibixPlayer';
 
 interface TitleWatchPageProps {
   initialItem: CatalogTitle;
   isSaved: boolean;
+  savedIdSet: Set<string>;
   initialSeason?: number;
   initialEpisode?: number;
   onBack: () => void;
+  onOpenTitle: (item: CatalogTitle) => void;
   onToggleSave: (item: CatalogTitle) => void;
   onRecordHistory: (item: CatalogTitle, season?: number, episode?: number) => void;
 }
@@ -23,14 +33,18 @@ interface TitleWatchPageProps {
 export function TitleWatchPage({
   initialItem,
   isSaved,
+  savedIdSet,
   initialSeason,
   initialEpisode,
   onBack,
+  onOpenTitle,
   onToggleSave,
   onRecordHistory,
 }: TitleWatchPageProps) {
   const [item, setItem] = useState<CatalogTitle>(initialItem);
   const [detailsLoading, setDetailsLoading] = useState(false);
+  const [similarItems, setSimilarItems] = useState<CatalogTitle[]>([]);
+  const [similarLoading, setSimilarLoading] = useState(false);
   const [seasons, setSeasons] = useState<SeasonEntry[]>(initialItem.seasons);
   const [voiceovers, setVoiceovers] = useState<string[]>(initialItem.voiceovers);
   const [selectedSeason, setSelectedSeason] = useState<number>(initialSeason ?? 1);
@@ -144,6 +158,86 @@ export function TitleWatchPage({
       controller.abort();
     };
   }, [initialItem.id]);
+
+  // Load similar titles based on primary genre (with trending fallback)
+  const primaryGenre = item.genres[0] ?? '';
+
+  useEffect(() => {
+    const controller = new AbortController();
+    let active = true;
+
+    const filterUnique = (list: CatalogTitle[]) => {
+      const seen = new Set<string>([item.id]);
+      const out: CatalogTitle[] = [];
+      for (const candidate of list) {
+        if (!candidate?.id || seen.has(candidate.id)) continue;
+        seen.add(candidate.id);
+        out.push(candidate);
+        if (out.length >= 10) break;
+      }
+      return out;
+    };
+
+    const loadSimilar = async () => {
+      setSimilarLoading(true);
+      try {
+        if (primaryGenre.length >= 2) {
+          const cached = await searchCachedCatalog(primaryGenre, 16).catch(() => []);
+          const cachedFiltered = filterUnique(cached);
+          if (active && cachedFiltered.length > 0) {
+            setSimilarItems(cachedFiltered);
+            setSimilarLoading(false);
+          }
+
+          let live = await searchVibixCatalog(primaryGenre, 18, controller.signal).catch(
+            () => []
+          );
+          if (live.length < 4 && active) {
+            const metaLive = await searchMetadataCatalog(
+              primaryGenre,
+              item.mediaType,
+              1,
+              controller.signal
+            ).catch(() => []);
+            live = [...live, ...metaLive];
+          }
+          const merged = filterUnique(live);
+          if (active && merged.length >= 4) {
+            setSimilarItems(merged);
+            syncItemsToCatalogCache(merged);
+            return;
+          }
+        }
+
+        // Fallback to trending of the same mediaType
+        const cachedTrend = await fetchCachedTrending(item.mediaType, 16).catch(
+          () => ({items: [] as CatalogTitle[]})
+        );
+        const trendFiltered = filterUnique(cachedTrend.items);
+        if (active && trendFiltered.length > 0) {
+          setSimilarItems(trendFiltered);
+          setSimilarLoading(false);
+          return;
+        }
+
+        const liveTrend = await fetchTrending(item.mediaType, 1, controller.signal).catch(
+          () => ({items: [] as CatalogTitle[]})
+        );
+        if (active) {
+          const filtered = filterUnique(liveTrend.items);
+          setSimilarItems(filtered);
+        }
+      } finally {
+        if (active) setSimilarLoading(false);
+      }
+    };
+
+    void loadSimilar();
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [item.id, item.mediaType, primaryGenre]);
 
   // Save to watch history in localStorage whenever user opens title or changes episode
   useEffect(() => {
@@ -402,6 +496,44 @@ export function TitleWatchPage({
           </dl>
         </div>
       </section>
+
+      {/* Similar titles recommendations */}
+      {(similarLoading || similarItems.length > 0) && (
+        <section className="mt-12" aria-label="Похожие фильмы и сериалы">
+          <div className="flex items-baseline justify-between gap-4">
+            <h2 className="font-display text-[22px] font-bold tracking-tight text-[#F5F5F5] sm:text-[26px]">
+              Похожие
+            </h2>
+            {primaryGenre && (
+              <span className="text-sm text-[#8A8A8A]">{primaryGenre}</span>
+            )}
+          </div>
+
+          {similarLoading && similarItems.length === 0 ? (
+            <div className="mt-5 grid grid-cols-2 gap-x-4 gap-y-7 sm:grid-cols-3 sm:gap-x-5 lg:grid-cols-5">
+              {Array.from({length: 5}).map((_, idx) => (
+                <div key={idx} className="animate-pulse">
+                  <div className="aspect-[2/3] w-full rounded-[20px] bg-[#1F1F1F]" />
+                  <div className="mt-3 h-4 w-3/4 rounded bg-[#1F1F1F]" />
+                  <div className="mt-1.5 h-3 w-1/2 rounded bg-[#1A1A1A]" />
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="mt-5 grid grid-cols-2 gap-x-4 gap-y-7 sm:grid-cols-3 sm:gap-x-5 lg:grid-cols-5">
+              {similarItems.map((similar) => (
+                <CatalogPosterCard
+                  key={`${similar.source}-${similar.id}`}
+                  item={similar}
+                  isSaved={savedIdSet.has(similar.id)}
+                  onOpen={onOpenTitle}
+                  onToggleSave={onToggleSave}
+                />
+              ))}
+            </div>
+          )}
+        </section>
+      )}
     </div>
   );
 }

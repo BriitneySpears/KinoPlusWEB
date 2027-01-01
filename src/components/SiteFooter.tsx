@@ -12,56 +12,7 @@ interface SiteFooterProps {
 }
 
 const STORAGE_SUBSCRIBED_KEY = 'kinoplus_newsletter_email';
-
-const SOCIAL_LINKS = [
-  {
-    id: 'telegram',
-    label: 'Telegram',
-    icon: (
-      <svg viewBox="0 0 24 24" className="h-6 w-6 fill-current" aria-hidden="true">
-        <path d="M21.9 4.6c.3-1.2-.5-1.7-1.5-1.3L2.7 10.1c-1.2.5-1.2 1.1-.2 1.4l4.5 1.4 10.5-6.6c.5-.3.9-.1.6.2l-8.5 7.7-.3 4.6c.5 0 .7-.2 1-.5l2.3-2.2 4.8 3.5c.9.5 1.5.2 1.7-.8l2.8-14.2z" />
-      </svg>
-    ),
-  },
-  {
-    id: 'vk',
-    label: 'ВКонтакте',
-    icon: (
-      <svg viewBox="0 0 24 24" className="h-6 w-6 fill-current" aria-hidden="true">
-        <path d="M12.9 18.2c-6.2 0-9.7-4.2-9.9-11.2h3.1c.1 5.1 2.4 7.3 4.2 7.7V7h2.9v4.4c1.8-.2 3.6-2.2 4.2-4.4h2.9c-.5 2.7-2.5 4.7-3.9 5.5 1.4.7 3.7 2.4 4.6 5.7h-3.2c-.7-2.1-2.4-3.8-4.6-4v4h-.3z" />
-      </svg>
-    ),
-  },
-  {
-    id: 'youtube',
-    label: 'YouTube',
-    icon: (
-      <svg viewBox="0 0 24 24" className="h-6 w-6 fill-current" aria-hidden="true">
-        <path d="M22.5 7.2a2.8 2.8 0 0 0-2-2C18.8 4.7 12 4.7 12 4.7s-6.8 0-8.5.5a2.8 2.8 0 0 0-2 2C1 8.9 1 12 1 12s0 3.1.5 4.8a2.8 2.8 0 0 0 2 2c1.7.5 8.5.5 8.5.5s6.8 0 8.5-.5a2.8 2.8 0 0 0 2-2c.5-1.7.5-4.8.5-4.8s0-3.1-.5-4.8zM9.8 15.1V8.9l5.7 3.1-5.7 3.1z" />
-      </svg>
-    ),
-  },
-  {
-    id: 'tiktok',
-    label: 'TikTok',
-    icon: (
-      <svg viewBox="0 0 24 24" className="h-6 w-6 fill-current" aria-hidden="true">
-        <path d="M16.6 5.8a4.8 4.8 0 0 0 3.2 1.2V4a3.2 3.2 0 0 1-3.2-3h-3v13.1a2.6 2.6 0 1 1-1.8-2.5V8.5a5.6 5.6 0 1 0 4.8 5.6V8.2a7.7 7.7 0 0 0 4.4 1.4V6.6a4.8 4.8 0 0 1-4.4-.8z" />
-      </svg>
-    ),
-  },
-  {
-    id: 'instagram',
-    label: 'Instagram',
-    icon: (
-      <svg viewBox="0 0 24 24" className="h-6 w-6" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
-        <rect x="3" y="3" width="18" height="18" rx="5" />
-        <circle cx="12" cy="12" r="4" />
-        <circle cx="17.3" cy="6.7" r="1" fill="currentColor" stroke="none" />
-      </svg>
-    ),
-  },
-];
+const TELEGRAM_URL = 'https://t.me/FilmsBritney';
 
 export function SiteFooter({
   onHome,
@@ -80,7 +31,6 @@ export function SiteFooter({
     }
   });
   const [submitting, setSubmitting] = useState(false);
-  const [socialNotice, setSocialNotice] = useState('');
 
   const handleSubscribe = async (e: FormEvent) => {
     e.preventDefault();
@@ -123,13 +73,6 @@ export function SiteFooter({
     } finally {
       setSubmitting(false);
     }
-  };
-
-  const handleSocialClick = (label: string) => {
-    setSocialNotice(`Страница Кино Плюс в ${label} скоро откроется.`);
-    window.setTimeout(() => {
-      setSocialNotice((prev) => (prev.includes(label) ? '' : prev));
-    }, 3200);
   };
 
   const scrollToTop = () => {
@@ -237,29 +180,19 @@ export function SiteFooter({
             Мы в соцсетях
           </h3>
 
-          <div className="mt-5 flex flex-wrap items-center justify-center gap-6 sm:gap-8">
-            {SOCIAL_LINKS.map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => handleSocialClick(item.label)}
-                aria-label={item.label}
-                className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-xl text-[#F5F5F5] transition-colors duration-150 hover:text-[#FFE01B] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#FFE01B]"
-              >
-                {item.icon}
-              </button>
-            ))}
-          </div>
-
-          {socialNotice && (
-            <p
-              className="mt-3 text-xs text-[#9A9A9A]"
-              role="status"
-              aria-live="polite"
+          <div className="mt-5 flex items-center justify-center">
+            <a
+              href={TELEGRAM_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              aria-label="Telegram"
+              className="flex h-10 w-10 items-center justify-center rounded-xl text-[#F5F5F5] transition-colors duration-150 hover:text-[#FFE01B] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#FFE01B]"
             >
-              {socialNotice}
-            </p>
-          )}
+              <svg viewBox="0 0 24 24" className="h-6 w-6 fill-current" aria-hidden="true">
+                <path d="M21.9 4.6c.3-1.2-.5-1.7-1.5-1.3L2.7 10.1c-1.2.5-1.2 1.1-.2 1.4l4.5 1.4 10.5-6.6c.5-.3.9-.1.6.2l-8.5 7.7-.3 4.6c.5 0 .7-.2 1-.5l2.3-2.2 4.8 3.5c.9.5 1.5.2 1.7-.8l2.8-14.2z" />
+              </svg>
+            </a>
+          </div>
         </div>
 
         {/* Two centered columns */}
