@@ -56,24 +56,34 @@ export function AuthModal({isOpen, onClose}: AuthModalProps) {
     setError('');
     setNotice('');
     try {
-      const {error: otpErr} = await supabase.auth.signInWithOtp({
-        email: targetEmail,
-        options: {
-          shouldCreateUser: true,
-          data: name.trim() ? {display_name: name.trim()} : undefined,
-        },
+      const res = await fetch('/api/auth/send-code', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          email: targetEmail,
+          name: name.trim() || undefined,
+        }),
       });
-      if (otpErr) {
+
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        setError('Отправка кода через Resend работает после публикации сайта на Vercel.');
+        return;
+      }
+
+      const payload = (await res.json()) as {ok?: boolean; error?: string};
+      if (!res.ok || !payload.ok) {
         setError(
-          otpErr.message.includes('rate')
-            ? 'Слишком много запросов. Подождите минуту и попробуйте снова.'
-            : 'Не удалось отправить код. Проверьте почту и настройки SMTP (Resend) в Supabase.'
+          payload.error || 'Не удалось отправить код. Попробуйте ещё раз позже.'
         );
         return;
       }
+
       setStep('code');
       setCooldown(60);
       setNotice(`Мы отправили код подтверждения на ${targetEmail}`);
+    } catch {
+      setError('Нет связи с сервером. Попробуйте ещё раз позже.');
     } finally {
       setLoading(false);
     }
