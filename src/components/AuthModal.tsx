@@ -131,20 +131,25 @@ export function AuthModal({isOpen, onClose}: AuthModalProps) {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm"
+      className="fixed inset-0 z-50 flex items-end justify-center bg-black/80 p-0 backdrop-blur-sm sm:items-center sm:p-4"
       role="dialog"
       aria-modal="true"
       aria-labelledby="auth-modal-title"
       onClick={onClose}
     >
       <div
-        className="relative w-full max-w-md rounded-[28px] border border-white/[0.08] bg-[#1A1A1A] p-7 shadow-2xl"
+        className="relative max-h-[92vh] w-full overflow-y-auto rounded-t-[28px] rounded-b-none border-x-0 border-b-0 border-t border-white/[0.1] bg-[#1A1A1A] px-6 pb-[calc(1.75rem+env(safe-area-inset-bottom))] pt-3 shadow-2xl sm:max-w-md sm:rounded-[28px] sm:border sm:border-white/[0.08] sm:p-7"
         onClick={(e) => e.stopPropagation()}
       >
+        <div
+          aria-hidden="true"
+          className="mx-auto mb-4 h-1 w-10 rounded-full bg-white/15 sm:hidden"
+        />
+
         <button
           type="button"
           onClick={onClose}
-          className="absolute right-4 top-4 flex h-9 w-9 cursor-pointer items-center justify-center rounded-xl bg-[#292929] text-[#E6E6E6] transition-colors hover:bg-[#363636]"
+          className="absolute right-4 top-5 flex h-9 w-9 cursor-pointer items-center justify-center rounded-xl bg-[#292929] text-[#E6E6E6] transition-colors hover:bg-[#363636] sm:top-4"
           aria-label="Закрыть окно входа"
         >
           <X className="h-4 w-4" />

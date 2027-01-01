@@ -334,8 +334,8 @@ export function InfoPageView({pageId, onBackToCatalog}: InfoPageViewProps) {
                         Поддержка пользователей
                       </option>
                       <option value="Правовые вопросы">Правовые вопросы</option>
-                      <option value="Подписка и оплата">
-                        Подписка и оплата
+                      <option value="Реклама и сотрудничество">
+                        Реклама и сотрудничество
                       </option>
                       <option value="Правообладателям">Правообладателям</option>
                       <option value="Предложения и партнёрство">

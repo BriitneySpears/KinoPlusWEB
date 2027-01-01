@@ -175,6 +175,9 @@ export async function verifyAdminRequest(
 
   // Require a confirmed email address on the verified Supabase auth user
   if (!authUser.email_confirmed_at) {
+    console.error('verifyAdminRequest denied: email_not_confirmed', {
+      userId: authUser.id,
+    });
     return {ok: false, status: 403, error: 'Доступ запрещён'};
   }
 
@@ -200,25 +203,44 @@ export async function verifyAdminRequest(
     adminErr = byEmail.error;
   }
 
-  if (adminErr || !adminRow) {
+  if (adminErr) {
+    console.error('verifyAdminRequest denied: app_admins_query_error', {
+      code: adminErr.code,
+      message: adminErr.message,
+    });
+    return {ok: false, status: 403, error: 'Доступ запрещён'};
+  }
+
+  if (!adminRow) {
+    console.error('verifyAdminRequest denied: admin_row_not_found', {
+      userId: authUser.id,
+    });
     return {ok: false, status: 403, error: 'Доступ запрещён'};
   }
 
   // Enforce exact email match and bound user_id invariants
   if (adminRow.user_id && adminRow.user_id !== authUser.id) {
+    console.error('verifyAdminRequest denied: user_id_mismatch');
     return {ok: false, status: 403, error: 'Доступ запрещён'};
   }
   if (String(adminRow.email).toLowerCase() !== userEmail) {
+    console.error('verifyAdminRequest denied: email_mismatch');
     return {ok: false, status: 403, error: 'Доступ запрещён'};
   }
 
   // Bind user_id on first verified admin access if not yet linked
   if (!adminRow.user_id) {
-    await supabase
+    const {error: bindErr} = await supabase
       .from('app_admins')
       .update({user_id: authUser.id})
       .eq('id', adminRow.id)
       .is('user_id', null);
+    if (bindErr) {
+      console.error('verifyAdminRequest bind user_id failed', {
+        code: bindErr.code,
+        message: bindErr.message,
+      });
+    }
   }
 
   return {ok: true, userId: authUser.id, email: userEmail};

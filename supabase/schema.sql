@@ -227,6 +227,13 @@ set
   user_id = coalesce(public.app_admins.user_id, excluded.user_id),
   is_active = true;
 
--- Запрет прямого доступа к таблице подписчиков из браузера
+-- Запрет прямого доступа к таблице подписчиков из браузера и явные права для сервера
 revoke all on public.newsletter_subscribers from public, anon, authenticated;
+grant all on public.newsletter_subscribers to service_role;
+grant usage, select on sequence public.newsletter_subscribers_id_seq to service_role;
+grant all on public.app_admins to service_role;
+grant all on public.admin_audit_logs to service_role;
+grant usage, select on sequence public.admin_audit_logs_id_seq to service_role;
+grant all on public.catalog_cache to service_role;
+
 

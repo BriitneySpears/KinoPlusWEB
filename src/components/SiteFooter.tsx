@@ -364,7 +364,7 @@ export function SiteFooter({
                   onClick={() => onOpenPage('billing')}
                   className="cursor-pointer transition-colors hover:text-[#FFE01B]"
                 >
-                  Подписка и оплата
+                  Бесплатный доступ
                 </button>
               </li>
               <li>

@@ -44,11 +44,31 @@ export default async function handler(
   const token = crypto.randomBytes(24).toString('hex');
   const nowIso = new Date().toISOString();
 
-  const {data: existing} = await supabase
+  const describeDbError = (err: {code?: string; message?: string}): string => {
+    const code = err.code || '';
+    if (code === '42P01') {
+      return 'Таблица newsletter_subscribers ещё не создана в базе данных.';
+    }
+    if (code === '42501') {
+      return 'Нет прав на запись в базу — проверьте SUPABASE_SECRET_KEY (должен быть Secret key sb_secret_...).';
+    }
+    return 'Не удалось сохранить подписку';
+  };
+
+  const {data: existing, error: selectErr} = await supabase
     .from('newsletter_subscribers')
     .select('id, status, unsubscribe_token')
     .eq('email', email)
     .maybeSingle();
+
+  if (selectErr) {
+    console.error('newsletter_subscribers select failed', {
+      code: selectErr.code,
+      message: selectErr.message,
+    });
+    sendJson(res, 500, {error: describeDbError(selectErr)});
+    return;
+  }
 
   let unsubscribeToken = token;
   let wasAlreadyActive = false;
@@ -66,7 +86,11 @@ export default async function handler(
       .eq('id', existing.id);
 
     if (updateErr) {
-      sendJson(res, 500, {error: 'Не удалось оформить подписку'});
+      console.error('newsletter_subscribers update failed', {
+        code: updateErr.code,
+        message: updateErr.message,
+      });
+      sendJson(res, 500, {error: describeDbError(updateErr)});
       return;
     }
   } else {
@@ -81,7 +105,11 @@ export default async function handler(
       });
 
     if (insertErr) {
-      sendJson(res, 500, {error: 'Не удалось сохранить подписку'});
+      console.error('newsletter_subscribers insert failed', {
+        code: insertErr.code,
+        message: insertErr.message,
+      });
+      sendJson(res, 500, {error: describeDbError(insertErr)});
       return;
     }
   }
