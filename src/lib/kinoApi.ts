@@ -1,3 +1,5 @@
+const API_BASE = 'https://ikino.plus/api';
+
 export interface AltPlayerData {
   provider?: string;
   publisher_id?: string | number | null;
@@ -267,7 +269,12 @@ export function normalizeMetadataItem(raw: Record<string, unknown>): CatalogTitl
 }
 
 async function fetchJson<T>(url: string, signal?: AbortSignal): Promise<T> {
-  const res = await fetch(url, {signal});
+  const res = await fetch(url, {
+    method: 'GET',
+    mode: 'cors',
+    credentials: 'omit',
+    signal,
+  });
   const text = await res.text();
   let data: unknown = null;
   try {
@@ -280,9 +287,7 @@ async function fetchJson<T>(url: string, signal?: AbortSignal): Promise<T> {
       data && typeof data === 'object' && 'error' in data
         ? String((data as Record<string, unknown>).error)
         : '';
-    throw new Error(
-      serverMsg || `Ошибка сервера (${res.status}). Проверьте маршрут /api/kino/health`
-    );
+    throw new Error(serverMsg || `Ошибка загрузки (${res.status})`);
   }
   if (data === null) {
     throw new Error('Сервер вернул пустой или некорректный ответ');
@@ -300,7 +305,7 @@ export async function fetchTrending(
     items?: Record<string, unknown>[];
     page?: number;
     total_pages?: number;
-  }>(`/api/kino/metadata/trending?${params.toString()}`, signal);
+  }>(`${API_BASE}/metadata/trending?${params.toString()}`, signal);
 
   const items = Array.isArray(data.items)
     ? data.items.map(normalizeMetadataItem)
@@ -322,7 +327,7 @@ export async function searchVibixCatalog(
   if (q.length < 2) return [];
   const params = new URLSearchParams({q, limit: String(limit)});
   const data = await fetchJson<{items?: Record<string, unknown>[]}>(
-    `/api/kino/ext/search?${params.toString()}`,
+    `${API_BASE}/ext/search?${params.toString()}`,
     signal
   );
   return Array.isArray(data.items) ? data.items.map(normalizeVibixItem) : [];
@@ -338,7 +343,7 @@ export async function searchMetadataCatalog(
   if (q.length < 2) return [];
   const params = new URLSearchParams({q, type, page: String(page)});
   const data = await fetchJson<{items?: Record<string, unknown>[]}>(
-    `/api/kino/metadata/search?${params.toString()}`,
+    `${API_BASE}/metadata/search?${params.toString()}`,
     signal
   );
   return Array.isArray(data.items) ? data.items.map(normalizeMetadataItem) : [];
@@ -349,7 +354,7 @@ export async function fetchVibixItem(
   signal?: AbortSignal
 ): Promise<CatalogTitle | null> {
   const data = await fetchJson<{item?: Record<string, unknown>}>(
-    `/api/kino/ext/item/${encodeURIComponent(id)}`,
+    `${API_BASE}/ext/item/${encodeURIComponent(id)}`,
     signal
   );
   return data.item ? normalizeVibixItem(data.item) : null;
@@ -360,7 +365,7 @@ export async function fetchMetadataItem(
   signal?: AbortSignal
 ): Promise<CatalogTitle | null> {
   const data = await fetchJson<{item?: Record<string, unknown>}>(
-    `/api/kino/metadata/item/${encodeURIComponent(id)}`,
+    `${API_BASE}/metadata/item/${encodeURIComponent(id)}`,
     signal
   );
   return data.item ? normalizeMetadataItem(data.item) : null;
@@ -377,7 +382,7 @@ export async function resolveVibixPlayer(
   if (!params.toString()) return {found: false, altPlayer: null};
 
   const data = await fetchJson<{found?: boolean; alt_player?: AltPlayerData | null}>(
-    `/api/kino/ext/resolve?${params.toString()}`,
+    `${API_BASE}/ext/resolve?${params.toString()}`,
     signal
   );
   return {
@@ -403,7 +408,7 @@ export async function fetchVibixMeta(
     found?: boolean;
     seasons?: unknown;
     voiceovers?: unknown;
-  }>(`/api/kino/ext/meta?${params.toString()}`, signal);
+  }>(`${API_BASE}/ext/meta?${params.toString()}`, signal);
 
   return {
     found: Boolean(data.found),
