@@ -249,13 +249,10 @@ export function NewsletterAdminPage({
                 : 'Рассылка недоступна'}
           </p>
           <p className="mt-2 max-w-md text-sm leading-relaxed text-[#9A9A9A]">
-            {accessError}
+            {errorStatus === 403
+              ? 'Эта страница доступна только администратору.'
+              : accessError}
           </p>
-          {errorStatus === 403 && userEmail && (
-            <p className="mt-3 text-xs text-[#7F7F7F]">
-              Текущий аккаунт: <span className="text-[#D4D4D4]">{userEmail}</span>. Добавьте его в переменную <code className="text-[#FFE01B]">NEWSLETTER_ADMIN_EMAILS</code>.
-            </p>
-          )}
           <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
             {errorStatus === 401 && (
               <button

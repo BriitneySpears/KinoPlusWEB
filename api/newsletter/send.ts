@@ -151,6 +151,15 @@ export default async function handler(
       return;
     }
 
+    await supabase.from('admin_audit_logs').insert({
+      admin_user_id: auth.userId,
+      admin_email: auth.email,
+      action: 'newsletter_test_send',
+      subject,
+      recipient_count: 1,
+      test_only: true,
+    });
+
     sendJson(res, 200, {ok: true, sent: 1, testOnly: true});
     return;
   }
@@ -210,6 +219,15 @@ export default async function handler(
       sent += chunk.length;
     }
   }
+
+  await supabase.from('admin_audit_logs').insert({
+    admin_user_id: auth.userId,
+    admin_email: auth.email,
+    action: 'newsletter_broadcast',
+    subject,
+    recipient_count: sent,
+    test_only: false,
+  });
 
   sendJson(res, 200, {ok: true, sent, total: subscribers.length});
 }

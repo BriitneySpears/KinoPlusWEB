@@ -149,40 +149,79 @@ export function escapeHtml(input: string): string {
     .replaceAll("'", '&#39;');
 }
 
-export function getAdminEmailSet(): Set<string> {
-  const raw = process.env.NEWSLETTER_ADMIN_EMAILS || '';
-  return new Set(
-    raw
-      .split(',')
-      .map((s) => s.trim().toLowerCase())
-      .filter(Boolean)
-  );
-}
-
 export async function verifyAdminRequest(
   req: NodeLikeRequest,
   supabase: SupabaseClient
-): Promise<{ok: true; email: string} | {ok: false; status: number; error: string}> {
+): Promise<
+  | {ok: true; userId: string; email: string}
+  | {ok: false; status: number; error: string}
+> {
   const authHeader = getHeader(req, 'authorization');
   const match = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
   if (!match) {
     return {ok: false, status: 401, error: 'Требуется авторизация'};
   }
+
   const token = match[1].trim();
-  const {data, error} = await supabase.auth.getUser(token);
-  if (error || !data?.user?.email) {
+  if (token.length < 20 || token.length > 4096) {
     return {ok: false, status: 401, error: 'Недействительная сессия'};
   }
-  const userEmail = data.user.email.toLowerCase();
-  const admins = getAdminEmailSet();
-  if (admins.size === 0 || !admins.has(userEmail)) {
-    return {
-      ok: false,
-      status: 403,
-      error: 'У этого аккаунта нет прав на отправку рассылок',
-    };
+
+  const {data, error} = await supabase.auth.getUser(token);
+  const authUser = data?.user;
+  if (error || !authUser?.id || !authUser.email) {
+    return {ok: false, status: 401, error: 'Недействительная сессия'};
   }
-  return {ok: true, email: userEmail};
+
+  // Require a confirmed email address on the verified Supabase auth user
+  if (!authUser.email_confirmed_at) {
+    return {ok: false, status: 403, error: 'Доступ запрещён'};
+  }
+
+  const userEmail = authUser.email.toLowerCase();
+
+  // Strictly check server-only public.app_admins table using parameterized eq queries
+  let {data: adminRow, error: adminErr} = await supabase
+    .from('app_admins')
+    .select('id, user_id, email, is_active')
+    .eq('is_active', true)
+    .eq('user_id', authUser.id)
+    .maybeSingle();
+
+  if (!adminErr && !adminRow) {
+    const byEmail = await supabase
+      .from('app_admins')
+      .select('id, user_id, email, is_active')
+      .eq('is_active', true)
+      .eq('email', userEmail)
+      .is('user_id', null)
+      .maybeSingle();
+    adminRow = byEmail.data;
+    adminErr = byEmail.error;
+  }
+
+  if (adminErr || !adminRow) {
+    return {ok: false, status: 403, error: 'Доступ запрещён'};
+  }
+
+  // Enforce exact email match and bound user_id invariants
+  if (adminRow.user_id && adminRow.user_id !== authUser.id) {
+    return {ok: false, status: 403, error: 'Доступ запрещён'};
+  }
+  if (String(adminRow.email).toLowerCase() !== userEmail) {
+    return {ok: false, status: 403, error: 'Доступ запрещён'};
+  }
+
+  // Bind user_id on first verified admin access if not yet linked
+  if (!adminRow.user_id) {
+    await supabase
+      .from('app_admins')
+      .update({user_id: authUser.id})
+      .eq('id', adminRow.id)
+      .is('user_id', null);
+  }
+
+  return {ok: true, userId: authUser.id, email: userEmail};
 }
 
 export function getSiteOrigin(req: NodeLikeRequest): string {

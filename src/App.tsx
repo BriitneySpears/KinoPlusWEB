@@ -4,7 +4,6 @@ import {
   ChevronRight,
   Clock,
   LogOut,
-  Mail,
   Menu,
   RefreshCw,
   Search,
@@ -570,16 +569,6 @@ export default function App() {
     setUnsubscribeToken(null);
     setActiveInfoPage(id);
     window.location.hash = `#/${id}`;
-    window.scrollTo({top: 0, behavior: 'smooth'});
-  };
-
-  const openAdminPage = () => {
-    setMenuOpen(false);
-    setActiveTitle(null);
-    setActiveInfoPage(null);
-    setUnsubscribeToken(null);
-    setActiveAdminPage(true);
-    window.location.hash = '#/admin';
     window.scrollTo({top: 0, behavior: 'smooth'});
   };
 
@@ -1317,16 +1306,6 @@ export default function App() {
                   {savedItems.length}
                 </span>
               </button>
-              {user && (
-                <button
-                  type="button"
-                  onClick={openAdminPage}
-                  className="flex cursor-pointer items-center gap-2.5 rounded-xl px-3.5 py-2.5 text-left text-[15px] font-medium text-[#E6E6E6] transition-colors hover:bg-[#242424]"
-                >
-                  <Mail className="h-4 w-4 text-[#FFE01B]" aria-hidden="true" />
-                  Рассылка
-                </button>
-              )}
             </nav>
 
             <div className="mt-auto pt-6">

@@ -17,16 +17,27 @@ create policy "Users read own profile"
   on public.profiles for select
   using (auth.uid() = id);
 
-drop policy if exists "Users insert own profile" on public.profiles;
-create policy "Users insert own profile"
-  on public.profiles for insert
-  with check (auth.uid() = id);
-
 drop policy if exists "Users update own profile" on public.profiles;
 create policy "Users update own profile"
   on public.profiles for update
   using (auth.uid() = id)
   with check (auth.uid() = id);
+
+-- Запрещаем пользователю менять любые служебные колонки профиля (id, email, created_at)
+revoke all on public.profiles from anon;
+revoke insert, update, delete on public.profiles from authenticated;
+grant select on public.profiles to authenticated;
+grant insert (id, email, display_name, updated_at) on public.profiles to authenticated;
+grant update (display_name, updated_at) on public.profiles to authenticated;
+
+-- Пользователь не может подставить чужую почту при первом INSERT
+drop policy if exists "Users insert own profile" on public.profiles;
+create policy "Users insert own profile"
+  on public.profiles for insert
+  with check (
+    auth.uid() = id
+    and (email is null or lower(email) = lower(coalesce(auth.jwt() ->> 'email', '')))
+  );
 
 -- Автоматическое создание профиля при регистрации / первом входе по коду
 create or replace function public.handle_new_user()
@@ -149,3 +160,73 @@ drop policy if exists "Public can read catalog cache" on public.catalog_cache;
 create policy "Public can read catalog cache"
   on public.catalog_cache for select
   using (true);
+
+revoke insert, update, delete on public.catalog_cache from anon, authenticated;
+
+-- 6. Список администраторов (строго серверная таблица, недоступна из браузера)
+create table if not exists public.app_admins (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid unique references auth.users (id) on delete cascade,
+  email text not null unique check (email = lower(email)),
+  is_active boolean not null default true,
+  granted_at timestamptz not null default now()
+);
+
+alter table public.app_admins enable row level security;
+
+-- Полный запрет на чтение/изменение/удаление из браузера для любых ролей
+revoke all on public.app_admins from public, anon, authenticated;
+
+-- Автоматически привязывает user_id к записи администратора при первом входе по подтверждённой почте
+create or replace function public.link_admin_user()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  if new.email is not null and new.email_confirmed_at is not null then
+    update public.app_admins
+    set user_id = new.id
+    where lower(email) = lower(new.email)
+      and user_id is null;
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists on_auth_user_link_admin on auth.users;
+create trigger on_auth_user_link_admin
+  after insert or update of email_confirmed_at on auth.users
+  for each row execute procedure public.link_admin_user();
+
+-- 7. Неизменяемый журнал действий администратора (только для сервера)
+create table if not exists public.admin_audit_logs (
+  id bigserial primary key,
+  admin_user_id uuid references auth.users (id) on delete set null,
+  admin_email text not null,
+  action text not null,
+  subject text,
+  recipient_count integer not null default 0,
+  test_only boolean not null default false,
+  created_at timestamptz not null default now()
+);
+
+alter table public.admin_audit_logs enable row level security;
+revoke all on public.admin_audit_logs from public, anon, authenticated;
+
+-- Назначение администратора (безопасно запускать повторно)
+insert into public.app_admins (user_id, email, is_active)
+values (
+  (select id from auth.users where lower(email) = lower('hoydrop@gmail.com') and email_confirmed_at is not null limit 1),
+  lower('hoydrop@gmail.com'),
+  true
+)
+on conflict (email) do update
+set
+  user_id = coalesce(public.app_admins.user_id, excluded.user_id),
+  is_active = true;
+
+-- Запрет прямого доступа к таблице подписчиков из браузера
+revoke all on public.newsletter_subscribers from public, anon, authenticated;
+
