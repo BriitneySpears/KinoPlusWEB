@@ -121,6 +121,11 @@ async function createServer() {
   const app = express();
   app.disable('x-powered-by');
 
+  // Health check matching Vercel function
+  app.get('/api/kino/health', (_req: Request, res: Response) => {
+    res.json({ok: true, service: 'kino-plus-proxy', upstream: 'ikino.plus'});
+  });
+
   // Strictly allowlisted open endpoints (no API keys, no tokens)
   app.get('/api/kino/ext/search', async (req: Request, res: Response) => {
     const q = singleQueryString(req.query.q);

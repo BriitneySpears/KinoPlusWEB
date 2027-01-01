@@ -268,13 +268,24 @@ export function normalizeMetadataItem(raw: Record<string, unknown>): CatalogTitl
 
 async function fetchJson<T>(url: string, signal?: AbortSignal): Promise<T> {
   const res = await fetch(url, {signal});
-  const data = await res.json().catch(() => ({}));
+  const text = await res.text();
+  let data: unknown = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    data = null;
+  }
   if (!res.ok) {
-    const message =
+    const serverMsg =
       data && typeof data === 'object' && 'error' in data
         ? String((data as Record<string, unknown>).error)
-        : 'Не удалось загрузить данные';
-    throw new Error(message);
+        : '';
+    throw new Error(
+      serverMsg || `Ошибка сервера (${res.status}). Проверьте маршрут /api/kino/health`
+    );
+  }
+  if (data === null) {
+    throw new Error('Сервер вернул пустой или некорректный ответ');
   }
   return data as T;
 }

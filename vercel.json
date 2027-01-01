@@ -4,8 +4,8 @@
   "outputDirectory": "dist",
   "rewrites": [
     {
-      "source": "/api/kino/:path*",
-      "destination": "/api/kino?__path=:path*"
+      "source": "/api/kino/(.*)",
+      "destination": "/api/kino?__path=$1"
     },
     {
       "source": "/((?!api/).*)",
