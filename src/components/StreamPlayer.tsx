@@ -7,14 +7,28 @@ interface StreamPlayerProps {
   url: string | null;
   posterUrl?: string | null;
   title: string;
+  onFallbackToPlayer2?: () => void;
 }
 
 function isHlsStream(url: string): boolean {
-  const lower = url.toLowerCase();
-  return lower.includes('.m3u8') || lower.includes('m3u8');
+  return /\.m3u8(?:[?#]|$)/i.test(url) || url.toLowerCase().includes('m3u8');
 }
 
-export function StreamPlayer({url, posterUrl, title}: StreamPlayerProps) {
+function isIkinoHost(url: string): boolean {
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    return host === 'ikino.plus' || host.endsWith('.ikino.plus');
+  } catch {
+    return false;
+  }
+}
+
+export function StreamPlayer({
+  url,
+  posterUrl,
+  title,
+  onFallbackToPlayer2,
+}: StreamPlayerProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const hlsRef = useRef<Hls | null>(null);
   const resumeTimeRef = useRef<number>(0);
@@ -25,8 +39,11 @@ export function StreamPlayer({url, posterUrl, title}: StreamPlayerProps) {
 
   const safeUrl = sanitizeHttpUrl(url);
   const safePoster = sanitizeHttpUrl(posterUrl);
+  const videoCrossOrigin: 'anonymous' | undefined =
+    safeUrl && !isHlsStream(safeUrl) && isIkinoHost(safeUrl)
+      ? 'anonymous'
+      : undefined;
 
-  // Track episode key separately from track-switch to avoid seeking across episodes
   const prevTitleRef = useRef<string>('');
   useEffect(() => {
     if (prevTitleRef.current !== title) {
@@ -39,6 +56,8 @@ export function StreamPlayer({url, posterUrl, title}: StreamPlayerProps) {
     const video = videoRef.current;
     if (!video) return;
 
+    let cancelled = false;
+
     const cleanupHls = () => {
       if (hlsRef.current) {
         hlsRef.current.destroy();
@@ -49,8 +68,9 @@ export function StreamPlayer({url, posterUrl, title}: StreamPlayerProps) {
     cleanupHls();
 
     if (!safeUrl) {
+      video.pause();
       video.removeAttribute('src');
-      video.load();
+      video.removeAttribute('crossorigin');
       setStatus('empty');
       return;
     }
@@ -59,17 +79,21 @@ export function StreamPlayer({url, posterUrl, title}: StreamPlayerProps) {
     setErrorMsg('');
 
     const targetResume = resumeTimeRef.current;
+    let sought = false;
     const restoreTime = () => {
-      if (targetResume > 2 && Number.isFinite(video.duration)) {
+      if (sought) return;
+      if (targetResume > 2 && Number.isFinite(video.duration) && video.duration > targetResume + 2) {
+        sought = true;
         try {
-          video.currentTime = Math.min(targetResume, Math.max(0, video.duration - 2));
+          video.currentTime = targetResume;
         } catch {
-          // Ignore seek errors on live or unseekable streams
+          // Ignore seek errors on unseekable streams
         }
       }
     };
 
-    const handleCanPlay = () => {
+    const markReady = () => {
+      if (cancelled) return;
       restoreTime();
       setStatus('ready');
     };
@@ -81,17 +105,28 @@ export function StreamPlayer({url, posterUrl, title}: StreamPlayerProps) {
     };
 
     const handleVideoError = () => {
-      setErrorMsg('Не удалось воспроизвести видеопоток. Попробуйте сменить озвучку или переключиться на Плеер 2.');
+      if (cancelled) return;
+      if (!video.getAttribute('src') && !hlsRef.current) return;
+      setErrorMsg(
+        'Не удалось воспроизвести видеопоток. Попробуйте сменить озвучку или переключиться на Плеер 2.'
+      );
       setStatus('error');
     };
 
-    video.addEventListener('canplay', handleCanPlay);
-    video.addEventListener('loadedmetadata', restoreTime);
+    video.addEventListener('loadedmetadata', markReady);
+    video.addEventListener('loadeddata', markReady);
+    video.addEventListener('canplay', markReady);
+    video.addEventListener('playing', markReady);
     video.addEventListener('timeupdate', handleTimeUpdate);
     video.addEventListener('error', handleVideoError);
 
     if (isHlsStream(safeUrl)) {
-      if (Hls.isSupported()) {
+      // Check native HLS FIRST (iOS / iPadOS / macOS Safari) before MSE/hls.js
+      if (video.canPlayType('application/vnd.apple.mpegurl')) {
+        video.removeAttribute('crossorigin');
+        video.src = safeUrl;
+      } else if (Hls.isSupported()) {
+        video.crossOrigin = 'anonymous';
         const hls = new Hls({
           enableWorker: true,
           lowLatencyMode: false,
@@ -100,12 +135,11 @@ export function StreamPlayer({url, posterUrl, title}: StreamPlayerProps) {
         hlsRef.current = hls;
 
         hls.on(Hls.Events.MANIFEST_PARSED, () => {
-          setStatus('ready');
-          restoreTime();
+          markReady();
         });
 
         hls.on(Hls.Events.ERROR, (_event, data) => {
-          if (!data.fatal) return;
+          if (!data.fatal || cancelled) return;
           if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
             setErrorMsg('Ошибка загрузки HLS-потока. Проверьте соединение или попробуйте Плеер 2.');
             setStatus('error');
@@ -120,23 +154,26 @@ export function StreamPlayer({url, posterUrl, title}: StreamPlayerProps) {
 
         hls.loadSource(safeUrl);
         hls.attachMedia(video);
-      } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
-        // Native HLS on Safari / iOS
-        video.src = safeUrl;
-        video.load();
       } else {
         setErrorMsg('Ваш браузер не поддерживает HLS-потоки (.m3u8).');
         setStatus('error');
       }
     } else {
-      // Direct MP4 / stream endpoint — no referrerPolicy="no-referrer" so Origin/Referer corpkn.com is sent
+      // ikino.plus/stream/... requires CORS Origin (corpkn.com) to return Cross-Origin-Resource-Policy: cross-origin
+      if (isIkinoHost(safeUrl)) {
+        video.crossOrigin = 'anonymous';
+      } else {
+        video.removeAttribute('crossorigin');
+      }
       video.src = safeUrl;
-      video.load();
     }
 
     return () => {
-      video.removeEventListener('canplay', handleCanPlay);
-      video.removeEventListener('loadedmetadata', restoreTime);
+      cancelled = true;
+      video.removeEventListener('loadedmetadata', markReady);
+      video.removeEventListener('loadeddata', markReady);
+      video.removeEventListener('canplay', markReady);
+      video.removeEventListener('playing', markReady);
       video.removeEventListener('timeupdate', handleTimeUpdate);
       video.removeEventListener('error', handleVideoError);
       cleanupHls();
@@ -151,6 +188,7 @@ export function StreamPlayer({url, posterUrl, title}: StreamPlayerProps) {
         controls
         playsInline
         preload="metadata"
+        crossOrigin={videoCrossOrigin}
         poster={safePoster ?? undefined}
         aria-label={`Плеер: ${title}`}
         className={`h-full w-full bg-black ${status === 'error' || status === 'empty' ? 'hidden' : 'block'}`}
@@ -171,6 +209,15 @@ export function StreamPlayer({url, posterUrl, title}: StreamPlayerProps) {
           <p className="max-w-md text-sm text-[#9A9A9A]">
             Выберите другую серию или переключитесь на Плеер 2.
           </p>
+          {onFallbackToPlayer2 && (
+            <button
+              type="button"
+              onClick={onFallbackToPlayer2}
+              className="mt-2 cursor-pointer rounded-xl bg-[#FFE01B] px-5 py-2.5 font-display text-sm font-bold text-[#0F0F0F] transition-colors hover:bg-[#FFEB47]"
+            >
+              Открыть Плеер 2
+            </button>
+          )}
         </div>
       )}
 
@@ -187,14 +234,25 @@ export function StreamPlayer({url, posterUrl, title}: StreamPlayerProps) {
               {errorMsg}
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => setRetryToken((n) => n + 1)}
-            className="inline-flex cursor-pointer items-center gap-2 rounded-xl bg-[#FFE01B] px-5 py-2.5 font-display text-sm font-bold text-[#0F0F0F] transition-colors hover:bg-[#FFEB47]"
-          >
-            <RefreshCw className="h-4 w-4" />
-            Повторить
-          </button>
+          <div className="flex flex-wrap items-center justify-center gap-3">
+            <button
+              type="button"
+              onClick={() => setRetryToken((n) => n + 1)}
+              className="inline-flex cursor-pointer items-center gap-2 rounded-xl bg-[#FFE01B] px-5 py-2.5 font-display text-sm font-bold text-[#0F0F0F] transition-colors hover:bg-[#FFEB47]"
+            >
+              <RefreshCw className="h-4 w-4" />
+              Повторить
+            </button>
+            {onFallbackToPlayer2 && (
+              <button
+                type="button"
+                onClick={onFallbackToPlayer2}
+                className="cursor-pointer rounded-xl bg-[#262626] px-5 py-2.5 font-display text-sm font-semibold text-[#F5F5F5] transition-colors hover:bg-[#323232]"
+              >
+                Открыть Плеер 2
+              </button>
+            )}
+          </div>
         </div>
       )}
     </div>

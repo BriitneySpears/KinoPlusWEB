@@ -35,6 +35,16 @@ interface TitleWatchPageProps {
   onRecordHistory: (item: CatalogTitle, season?: number, episode?: number) => void;
 }
 
+function hasPlayer2(t: CatalogTitle): boolean {
+  return Boolean(t.altPlayer || t.kpId || t.imdbId);
+}
+
+function getDefaultPlayer(t: CatalogTitle): 'player1' | 'player2' {
+  if (hasPlayer2(t)) return 'player2';
+  if (hasStreamPlayer(t)) return 'player1';
+  return t.source === 'partner' ? 'player1' : 'player2';
+}
+
 export function TitleWatchPage({
   initialItem,
   isSaved,
@@ -60,7 +70,7 @@ export function TitleWatchPage({
   );
   const [selectedTrackLabel, setSelectedTrackLabel] = useState<string>('');
   const [activePlayer, setActivePlayer] = useState<'player1' | 'player2'>(() =>
-    hasStreamPlayer(initialItem) ? 'player1' : 'player2'
+    getDefaultPlayer(initialItem)
   );
   const userPickedPlayerRef = useRef(false);
   const [posterFailed, setPosterFailed] = useState(false);
@@ -75,7 +85,7 @@ export function TitleWatchPage({
     );
     setSelectedTrackLabel('');
     userPickedPlayerRef.current = false;
-    setActivePlayer(hasStreamPlayer(initialItem) ? 'player1' : 'player2');
+    setActivePlayer(getDefaultPlayer(initialItem));
     setPosterFailed(false);
   }, [initialItem.id, initialSeason, initialEpisode]);
 
@@ -204,8 +214,14 @@ export function TitleWatchPage({
           setVoiceovers(nextVoiceovers);
         }
 
-        if (!userPickedPlayerRef.current && hasStreamPlayer(enriched)) {
-          setActivePlayer('player1');
+        if (!userPickedPlayerRef.current) {
+          setActivePlayer(
+            hasPlayer2(enriched)
+              ? 'player2'
+              : hasStreamPlayer(enriched)
+                ? 'player1'
+                : 'player2'
+          );
         }
 
         // Fetch fallback Vibix seasons/voiceovers only when partner seasons aren't present
@@ -555,6 +571,14 @@ export function TitleWatchPage({
             url={activeStreamUrl}
             posterUrl={item.backdropUrl || item.posterUrl}
             title={`${item.title}-${selectedSeason}-${selectedEpisode}`}
+            onFallbackToPlayer2={
+              player2Available
+                ? () => {
+                    userPickedPlayerRef.current = true;
+                    setActivePlayer('player2');
+                  }
+                : undefined
+            }
           />
         ) : (
           <VibixPlayer
@@ -566,6 +590,19 @@ export function TitleWatchPage({
             episode={item.mediaType === 'tv' ? selectedEpisode : undefined}
             posterUrl={item.backdropUrl || item.posterUrl}
             title={item.title}
+            onFallbackToPlayer1={
+              player1Available
+                ? () => {
+                    userPickedPlayerRef.current = true;
+                    setActivePlayer('player1');
+                  }
+                : undefined
+            }
+            onNotFound={() => {
+              if (!userPickedPlayerRef.current && player1Available) {
+                setActivePlayer('player1');
+              }
+            }}
           />
         )}
       </div>

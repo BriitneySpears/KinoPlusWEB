@@ -80,6 +80,8 @@ interface VibixPlayerProps {
   episode?: number;
   posterUrl?: string | null;
   title: string;
+  onFallbackToPlayer1?: () => void;
+  onNotFound?: () => void;
 }
 
 type PlayerStatus = 'loading' | 'ready' | 'iframe' | 'not_found' | 'blocked';
@@ -93,8 +95,12 @@ export function VibixPlayer({
   episode,
   posterUrl,
   title,
+  onFallbackToPlayer1,
+  onNotFound,
 }: VibixPlayerProps) {
   const containerRef = useRef<HTMLDivElement>(null);
+  const onNotFoundRef = useRef(onNotFound);
+  onNotFoundRef.current = onNotFound;
   const [status, setStatus] = useState<PlayerStatus>('loading');
   const [resolvedPlayer, setResolvedPlayer] = useState<AltPlayerData | null>(altPlayer);
   const [iframeSrc, setIframeSrc] = useState<string | null>(null);
@@ -126,7 +132,10 @@ export function VibixPlayer({
       // Resolve via /api/kino/ext/resolve if neither <ins> nor iframeUrl is present yet
       if ((!parsed.pubId || !parsed.dt || !parsed.di) && !parsed.url) {
         if (!kpId && !imdbId) {
-          if (!cancelled) setStatus('not_found');
+          if (!cancelled) {
+            setStatus('not_found');
+            onNotFoundRef.current?.();
+          }
           return;
         }
         try {
@@ -138,6 +147,7 @@ export function VibixPlayer({
             parsed = extract(res.altPlayer);
           } else {
             setStatus('not_found');
+            onNotFoundRef.current?.();
             return;
           }
         } catch {
@@ -278,14 +288,25 @@ export function VibixPlayer({
               «Повторить».
             </p>
           </div>
-          <button
-            type="button"
-            onClick={handleRetry}
-            className="inline-flex cursor-pointer items-center gap-2 rounded-xl bg-[#FFE01B] px-5 py-2.5 font-display text-sm font-bold text-[#0F0F0F] transition-colors hover:bg-[#FFEB47]"
-          >
-            <RefreshCw className="h-4 w-4" />
-            Повторить
-          </button>
+          <div className="flex flex-wrap items-center justify-center gap-3">
+            <button
+              type="button"
+              onClick={handleRetry}
+              className="inline-flex cursor-pointer items-center gap-2 rounded-xl bg-[#FFE01B] px-5 py-2.5 font-display text-sm font-bold text-[#0F0F0F] transition-colors hover:bg-[#FFEB47]"
+            >
+              <RefreshCw className="h-4 w-4" />
+              Повторить
+            </button>
+            {onFallbackToPlayer1 && (
+              <button
+                type="button"
+                onClick={onFallbackToPlayer1}
+                className="inline-flex cursor-pointer items-center gap-2 rounded-xl bg-[#262626] px-5 py-2.5 font-display text-sm font-semibold text-[#F5F5F5] transition-colors hover:bg-[#333333]"
+              >
+                Открыть Плеер 1
+              </button>
+            )}
+          </div>
         </div>
       )}
 
@@ -299,14 +320,25 @@ export function VibixPlayer({
             Для этого тайтла источник в базе Vibix пока не найден. Попробуйте
             воспользоваться поиском — возможно, есть альтернативная карточка.
           </p>
-          <button
-            type="button"
-            onClick={handleRetry}
-            className="mt-1 inline-flex cursor-pointer items-center gap-2 rounded-xl bg-[#262626] px-4 py-2 text-sm font-medium text-[#F5F5F5] hover:bg-[#333333]"
-          >
-            <RefreshCw className="h-4 w-4" />
-            Проверить снова
-          </button>
+          <div className="mt-1 flex flex-wrap items-center justify-center gap-3">
+            {onFallbackToPlayer1 && (
+              <button
+                type="button"
+                onClick={onFallbackToPlayer1}
+                className="inline-flex cursor-pointer items-center gap-2 rounded-xl bg-[#FFE01B] px-5 py-2 font-display text-sm font-bold text-[#0F0F0F] transition-colors hover:bg-[#FFEB47]"
+              >
+                Открыть Плеер 1
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={handleRetry}
+              className="inline-flex cursor-pointer items-center gap-2 rounded-xl bg-[#262626] px-4 py-2 text-sm font-medium text-[#F5F5F5] hover:bg-[#333333]"
+            >
+              <RefreshCw className="h-4 w-4" />
+              Проверить снова
+            </button>
+          </div>
         </div>
       )}
     </div>
