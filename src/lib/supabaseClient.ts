@@ -195,7 +195,12 @@ export async function loadUserWatchHistory(
   if (error || !data) return [];
   return data.map((row) => ({
     id: String(row.title_id),
-    source: row.source === 'vibix' ? 'vibix' : 'metadata',
+    source:
+      row.source === 'partner'
+        ? 'partner'
+        : row.source === 'vibix'
+          ? 'vibix'
+          : 'metadata',
     mediaType: row.media_type === 'tv' ? 'tv' : 'movie',
     title: String(row.title),
     year: typeof row.year === 'number' ? row.year : null,

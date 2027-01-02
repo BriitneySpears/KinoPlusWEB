@@ -5,10 +5,10 @@ import {
   Loader2,
   Mail,
   Send,
-  ShieldAlert,
   Users,
 } from 'lucide-react';
 import {isSupabaseConfigured, supabase} from '../lib/supabaseClient';
+import {ErrorPage} from './ErrorPage';
 
 interface NewsletterAdminPageProps {
   userEmail: string | null;
@@ -239,38 +239,41 @@ export function NewsletterAdminPage({
           Проверяем доступ...
         </div>
       ) : accessError || !stats ? (
-        <div className="mt-10 flex flex-col items-center rounded-[24px] border border-white/[0.08] bg-[#1A1A1A] px-6 py-14 text-center">
-          <ShieldAlert className="h-8 w-8 text-[#FFE01B]" aria-hidden="true" />
-          <p className="mt-4 font-display text-lg font-bold text-[#F5F5F5]">
-            {errorStatus === 401
-              ? 'Требуется вход в аккаунт'
-              : errorStatus === 403
-                ? 'Доступ ограничен'
-                : 'Рассылка недоступна'}
-          </p>
-          <p className="mt-2 max-w-md text-sm leading-relaxed text-[#9A9A9A]">
-            {errorStatus === 403
-              ? 'Эта страница доступна только администратору.'
-              : accessError}
-          </p>
-          <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
-            {errorStatus === 401 && (
-              <button
-                type="button"
-                onClick={onOpenAuth}
-                className="cursor-pointer rounded-2xl bg-[#FFE01B] px-6 py-3 font-display text-sm font-bold text-[#0F0F0F] hover:bg-[#FFEB47]"
-              >
-                Войти по почте
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={onBack}
-              className="cursor-pointer rounded-2xl bg-[#262626] px-6 py-3 text-sm font-medium text-[#F5F5F5] hover:bg-[#323232]"
-            >
-              Вернуться в каталог
-            </button>
-          </div>
+        <div className="mt-10">
+          <ErrorPage
+            code={
+              errorStatus === 401
+                ? '401'
+                : errorStatus === 403
+                  ? '403'
+                  : errorStatus === 404
+                    ? '404'
+                    : errorStatus === 503
+                      ? '503'
+                      : '500'
+            }
+            compact
+            title={
+              errorStatus === 401
+                ? 'Требуется вход в аккаунт'
+                : errorStatus === 403
+                  ? 'Доступ ограничен'
+                  : 'Рассылка недоступна'
+            }
+            description={
+              errorStatus === 403
+                ? 'Эта страница доступна только администратору.'
+                : accessError ?? undefined
+            }
+            onPrimaryAction={errorStatus === 401 ? onOpenAuth : undefined}
+            primaryLabel={errorStatus === 401 ? 'Войти по почте' : undefined}
+            onRetry={
+              errorStatus !== 401 && errorStatus !== 403
+                ? () => void loadStats()
+                : undefined
+            }
+            onBack={onBack}
+          />
         </div>
       ) : (
         <div className="mt-8 space-y-8">

@@ -5,7 +5,6 @@ import {
   Clock,
   LogOut,
   Menu,
-  RefreshCw,
   Search,
   Trash2,
   User,
@@ -19,15 +18,21 @@ import {SiteFooter} from './components/SiteFooter';
 import {InfoPageView} from './components/InfoPageView';
 import {NewsletterAdminPage} from './components/NewsletterAdminPage';
 import {UnsubscribePage} from './components/UnsubscribePage';
+import {ErrorPage, type ErrorPageCode} from './components/ErrorPage';
 import {INFO_PAGE_ORDER, type InfoPageId} from './data/legalPages';
 import {GENRES, type GenreId} from './data/catalog';
 import {
   fetchMetadataItem,
+  fetchPartnerAnime,
+  fetchPartnerCatalog,
+  fetchPartnerTitle,
   fetchTrending,
   fetchVibixItem,
+  mergePartnerAndVibixResults,
   searchMetadataCatalog,
   searchVibixCatalog,
   type CatalogTitle,
+  type TitleSource,
   type WatchHistoryItem,
 } from './lib/kinoApi';
 import {
@@ -45,7 +50,7 @@ import {
   upsertUserWatchHistory,
 } from './lib/supabaseClient';
 
-type MediaFilter = 'all' | 'movie' | 'tv' | 'saved';
+type MediaFilter = 'all' | 'movie' | 'tv' | 'releases' | 'anime' | 'saved';
 
 interface UserProfile {
   id: string;
@@ -58,22 +63,64 @@ const STORAGE_HISTORY_KEY = 'kinoplus_watch_history_v1';
 const MAX_HISTORY_ITEMS = 16;
 const TRENDING_CACHE_TTL_MS = 30 * 60 * 1000;
 
+const ERROR_ROUTE_CODES: ErrorPageCode[] = [
+  '401',
+  '403',
+  '404',
+  '500',
+  '503',
+  'offline',
+];
+
 function parseHashRoute(): {
   infoPage: InfoPageId | null;
-  watch: {source: 'vibix' | 'metadata'; id: string} | null;
+  watch: {source: TitleSource; id: string} | null;
   admin: boolean;
   unsubscribeToken: string | null;
+  errorPage: ErrorPageCode | null;
 } {
   const rawHash = window.location.hash.replace(/^#\/?/, '').trim();
   const [pathPart, queryPart = ''] = rawHash.split('?');
-  const clean = pathPart.trim();
+  const clean = pathPart.replace(/\/+$/, '').trim();
 
   if (!clean) {
-    return {infoPage: null, watch: null, admin: false, unsubscribeToken: null};
+    const pathname = window.location.pathname.replace(/\/+$/, '') || '/';
+    if (pathname !== '/' && pathname !== '/index.html') {
+      return {
+        infoPage: null,
+        watch: null,
+        admin: false,
+        unsubscribeToken: null,
+        errorPage: '404',
+      };
+    }
+    return {
+      infoPage: null,
+      watch: null,
+      admin: false,
+      unsubscribeToken: null,
+      errorPage: null,
+    };
+  }
+
+  if (ERROR_ROUTE_CODES.includes(clean as ErrorPageCode)) {
+    return {
+      infoPage: null,
+      watch: null,
+      admin: false,
+      unsubscribeToken: null,
+      errorPage: clean as ErrorPageCode,
+    };
   }
 
   if (clean === 'admin') {
-    return {infoPage: null, watch: null, admin: true, unsubscribeToken: null};
+    return {
+      infoPage: null,
+      watch: null,
+      admin: true,
+      unsubscribeToken: null,
+      errorPage: null,
+    };
   }
 
   if (clean === 'unsubscribe') {
@@ -81,7 +128,13 @@ function parseHashRoute(): {
       new URLSearchParams(queryPart).get('token')?.trim() ||
       new URLSearchParams(window.location.search).get('token')?.trim() ||
       '';
-    return {infoPage: null, watch: null, admin: false, unsubscribeToken: token};
+    return {
+      infoPage: null,
+      watch: null,
+      admin: false,
+      unsubscribeToken: token,
+      errorPage: null,
+    };
   }
 
   if (INFO_PAGE_ORDER.includes(clean as InfoPageId)) {
@@ -90,23 +143,31 @@ function parseHashRoute(): {
       watch: null,
       admin: false,
       unsubscribeToken: null,
+      errorPage: null,
     };
   }
 
-  const watchMatch = /^watch\/(vibix|metadata)\/([a-zA-Z0-9_-]{1,64})$/.exec(clean);
+  const watchMatch = /^watch\/(partner|vibix|metadata)\/([a-zA-Z0-9_.-]{1,80})$/.exec(clean);
   if (watchMatch) {
     return {
       infoPage: null,
       watch: {
-        source: watchMatch[1] as 'vibix' | 'metadata',
+        source: watchMatch[1] as TitleSource,
         id: watchMatch[2],
       },
       admin: false,
       unsubscribeToken: null,
+      errorPage: null,
     };
   }
 
-  return {infoPage: null, watch: null, admin: false, unsubscribeToken: null};
+  return {
+    infoPage: null,
+    watch: null,
+    admin: false,
+    unsubscribeToken: null,
+    errorPage: '404',
+  };
 }
 
 function readJsonStorage<T>(key: string, fallback: T): T {
@@ -127,6 +188,8 @@ export default function App() {
   const [trendingItems, setTrendingItems] = useState<CatalogTitle[]>([]);
   const [trendingPage, setTrendingPage] = useState(1);
   const [trendingTotalPages, setTrendingTotalPages] = useState(1);
+  const [partnerOffset, setPartnerOffset] = useState(0);
+  const [partnerHasMore, setPartnerHasMore] = useState(false);
   const [trendingLoading, setTrendingLoading] = useState(true);
   const [trendingLoadingMore, setTrendingLoadingMore] = useState(false);
   const [trendingError, setTrendingError] = useState<string | null>(null);
@@ -148,6 +211,12 @@ export default function App() {
   );
   const [unsubscribeToken, setUnsubscribeToken] = useState<string | null>(
     () => parseHashRoute().unsubscribeToken
+  );
+  const [activeErrorPage, setActiveErrorPage] = useState<ErrorPageCode | null>(
+    () => parseHashRoute().errorPage
+  );
+  const [isOnline, setIsOnline] = useState<boolean>(() =>
+    typeof navigator === 'undefined' ? true : navigator.onLine
   );
   const [activeTitle, setActiveTitle] = useState<CatalogTitle | null>(null);
   const [activeResume, setActiveResume] = useState<{
@@ -191,6 +260,18 @@ export default function App() {
       // Ignore storage quota issues
     }
   }, [watchHistory]);
+
+  // Track browser online/offline state for calm error handling
+  useEffect(() => {
+    const handleOnline = () => setIsOnline(true);
+    const handleOffline = () => setIsOnline(false);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, []);
 
   // Supabase Auth session listener & cross-device profile/favorites/history sync
   useEffect(() => {
@@ -278,22 +359,77 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [searchInput]);
 
-  // Load trending showcase: instant read from Supabase catalog_cache, refresh from ikino.plus if empty/stale
-  useEffect(() => {
-    const apiType =
-      mediaFilter === 'movie'
-        ? 'movie'
-        : mediaFilter === 'tv'
-          ? 'tv'
-          : 'all';
+  // Load catalog feed for active tab: Trending (/metadata/trending), Наши релизы (/partner/catalog), or Аниме (/partner/anime)
+  const feedMode =
+    mediaFilter === 'releases'
+      ? 'releases'
+      : mediaFilter === 'anime'
+        ? 'anime'
+        : mediaFilter === 'movie'
+          ? 'movie'
+          : mediaFilter === 'tv'
+            ? 'tv'
+            : 'all';
 
+  useEffect(() => {
     const controller = new AbortController();
     let active = true;
 
     const load = async () => {
       setTrendingError(null);
       setTrendingLoading(true);
+      setPartnerOffset(0);
+      setPartnerHasMore(false);
 
+      if (feedMode === 'releases') {
+        try {
+          const res = await fetchPartnerCatalog(
+            {type: 'all', limit: 60, offset: 0},
+            controller.signal
+          );
+          if (!active) return;
+          setTrendingItems(res.items);
+          setPartnerOffset(res.items.length);
+          setPartnerHasMore(res.hasMore);
+          syncItemsToCatalogCache(res.items);
+        } catch (err) {
+          if (!active || controller.signal.aborted) return;
+          setTrendingError(
+            err instanceof Error
+              ? err.message
+              : 'Не удалось загрузить каталог релизов. Попробуйте позже.'
+          );
+        } finally {
+          if (active) setTrendingLoading(false);
+        }
+        return;
+      }
+
+      if (feedMode === 'anime') {
+        try {
+          const res = await fetchPartnerAnime(
+            {limit: 60, offset: 0},
+            controller.signal
+          );
+          if (!active) return;
+          setTrendingItems(res.items);
+          setPartnerOffset(res.items.length);
+          setPartnerHasMore(res.hasMore);
+          syncItemsToCatalogCache(res.items);
+        } catch (err) {
+          if (!active || controller.signal.aborted) return;
+          setTrendingError(
+            err instanceof Error
+              ? err.message
+              : 'Не удалось загрузить каталог аниме. Попробуйте позже.'
+          );
+        } finally {
+          if (active) setTrendingLoading(false);
+        }
+        return;
+      }
+
+      const apiType = feedMode;
       let showedCache = false;
       let cacheFresh = false;
       try {
@@ -348,17 +484,42 @@ export default function App() {
       active = false;
       controller.abort();
     };
-  }, [mediaFilter === 'movie' ? 'movie' : mediaFilter === 'tv' ? 'tv' : 'all', trendingReloadToken]);
+  }, [feedMode, trendingReloadToken]);
 
   const handleLoadMoreTrending = async () => {
-    if (trendingLoadingMore || trendingPage >= trendingTotalPages) return;
+    if (trendingLoadingMore) return;
+
+    if (feedMode === 'releases' || feedMode === 'anime') {
+      if (!partnerHasMore) return;
+      setTrendingLoadingMore(true);
+      try {
+        const res =
+          feedMode === 'anime'
+            ? await fetchPartnerAnime({limit: 60, offset: partnerOffset})
+            : await fetchPartnerCatalog({
+                type: 'all',
+                limit: 60,
+                offset: partnerOffset,
+              });
+        setTrendingItems((prev) => {
+          const seen = new Set(prev.map((i) => i.id));
+          const unique = res.items.filter((i) => !seen.has(i.id));
+          return [...prev, ...unique];
+        });
+        setPartnerOffset((prev) => prev + res.items.length);
+        setPartnerHasMore(res.hasMore);
+        syncItemsToCatalogCache(res.items);
+      } catch {
+        // Keep existing items visible
+      } finally {
+        setTrendingLoadingMore(false);
+      }
+      return;
+    }
+
+    if (trendingPage >= trendingTotalPages) return;
     const nextPage = trendingPage + 1;
-    const apiType =
-      mediaFilter === 'movie'
-        ? 'movie'
-        : mediaFilter === 'tv'
-          ? 'tv'
-          : 'all';
+    const apiType = feedMode;
     const currentLen = trendingItems.length;
 
     setTrendingLoadingMore(true);
@@ -383,7 +544,7 @@ export default function App() {
     }
   };
 
-  // Live search via ikino.plus with instant Supabase catalog_cache matches
+  // Unified parallel search across Partner (/api/partner/catalog) + Vibix (/api/ext/search) + instant cache
   const effectiveSearchQuery = useCallback(() => {
     if (debouncedQuery.length >= 2) return debouncedQuery;
     if (activeGenre) {
@@ -423,23 +584,57 @@ export default function App() {
       }
 
       try {
-        let items = await searchVibixCatalog(
-          activeQueryString,
-          30,
-          controller.signal
-        );
-        if (items.length === 0 && active) {
-          items = await searchMetadataCatalog(
+        if (mediaFilter === 'anime') {
+          const animeRes = await fetchPartnerAnime(
+            {q: activeQueryString, limit: 60, offset: 0},
+            controller.signal
+          );
+          if (!active) return;
+          setSearchResults(animeRes.items);
+          if (animeRes.items.length > 0) {
+            syncItemsToCatalogCache(animeRes.items);
+          }
+          return;
+        }
+
+        const [partnerOutcome, vibixOutcome] = await Promise.allSettled([
+          fetchPartnerCatalog(
+            {type: 'all', q: activeQueryString, limit: 60, offset: 0},
+            controller.signal
+          ),
+          searchVibixCatalog(activeQueryString, 30, controller.signal),
+        ]);
+
+        if (!active || controller.signal.aborted) return;
+
+        const partnerItems =
+          partnerOutcome.status === 'fulfilled' ? partnerOutcome.value.items : [];
+        const vibixItems =
+          vibixOutcome.status === 'fulfilled' ? vibixOutcome.value : [];
+
+        let merged = mergePartnerAndVibixResults(partnerItems, vibixItems);
+
+        if (
+          merged.length === 0 &&
+          partnerOutcome.status === 'rejected' &&
+          vibixOutcome.status === 'rejected'
+        ) {
+          throw partnerOutcome.reason;
+        }
+
+        if (merged.length === 0 && active) {
+          merged = await searchMetadataCatalog(
             activeQueryString,
             'all',
             1,
             controller.signal
           );
         }
+
         if (!active) return;
-        setSearchResults(items);
-        if (items.length > 0) {
-          syncItemsToCatalogCache(items);
+        setSearchResults(merged);
+        if (merged.length > 0) {
+          syncItemsToCatalogCache(merged);
         }
       } catch (err) {
         if (!active || controller.signal.aborted) return;
@@ -475,18 +670,23 @@ export default function App() {
       active = false;
       controller.abort();
     };
-  }, [activeQueryString, searchReloadToken]);
+  }, [activeQueryString, mediaFilter === 'anime', searchReloadToken]);
 
-  // Restore direct #/watch/... or #/terms or #/admin or #/unsubscribe hash on load / back / forward
+  // Restore direct #/watch/... or #/terms or #/admin or #/unsubscribe or error pages on load / back / forward
   const restoreWatchFromHash = useCallback(
-    async (source: 'vibix' | 'metadata', id: string) => {
+    async (source: TitleSource, id: string) => {
+      let hasAnyPreview = false;
+
       const fromSaved = savedItemsRef.current.find((i) => i.id === id);
       if (fromSaved) {
+        setActiveErrorPage(null);
         setActiveTitle(fromSaved);
         return;
       }
       const fromHistory = watchHistoryRef.current.find((h) => h.id === id);
       if (fromHistory) {
+        hasAnyPreview = true;
+        setActiveErrorPage(null);
         setActiveResume({
           season: fromHistory.season,
           episode: fromHistory.episode,
@@ -515,20 +715,31 @@ export default function App() {
 
       const cached = await fetchCachedItemById(id).catch(() => null);
       if (cached) {
+        hasAnyPreview = true;
+        setActiveErrorPage(null);
         setActiveTitle(cached);
       }
 
       try {
         const fetched =
-          source === 'vibix'
-            ? await fetchVibixItem(id)
-            : await fetchMetadataItem(id);
+          source === 'partner'
+            ? await fetchPartnerTitle(id)
+            : source === 'vibix'
+              ? await fetchVibixItem(id)
+              : await fetchMetadataItem(id);
         if (fetched) {
+          setActiveErrorPage(null);
           setActiveTitle(fetched);
           syncItemsToCatalogCache([fetched]);
+        } else if (!hasAnyPreview) {
+          setActiveTitle(null);
+          setActiveErrorPage('404');
         }
       } catch {
-        // Ignore if unreachable
+        if (!hasAnyPreview) {
+          setActiveTitle(null);
+          setActiveErrorPage(navigator.onLine ? '404' : 'offline');
+        }
       }
     },
     []
@@ -540,6 +751,7 @@ export default function App() {
       setActiveInfoPage(route.infoPage);
       setActiveAdminPage(route.admin);
       setUnsubscribeToken(route.unsubscribeToken);
+      setActiveErrorPage(route.errorPage);
       if (route.watch) {
         void restoreWatchFromHash(route.watch.source, route.watch.id);
       } else {
@@ -553,12 +765,9 @@ export default function App() {
   }, [restoreWatchFromHash]);
 
   const clearHash = () => {
-    if (window.location.hash) {
-      window.history.pushState(
-        null,
-        '',
-        window.location.pathname + window.location.search
-      );
+    const pathname = window.location.pathname;
+    if (window.location.hash || (pathname !== '/' && pathname !== '/index.html')) {
+      window.history.pushState(null, '', '/' + window.location.search);
     }
   };
 
@@ -567,6 +776,7 @@ export default function App() {
     setActiveTitle(null);
     setActiveAdminPage(false);
     setUnsubscribeToken(null);
+    setActiveErrorPage(null);
     setActiveInfoPage(id);
     window.location.hash = `#/${id}`;
     window.scrollTo({top: 0, behavior: 'smooth'});
@@ -580,6 +790,7 @@ export default function App() {
     setActiveInfoPage(null);
     setActiveAdminPage(false);
     setUnsubscribeToken(null);
+    setActiveErrorPage(null);
     setActiveResume(resume ?? {});
     setActiveTitle(item);
     window.location.hash = `#/watch/${item.source}/${encodeURIComponent(item.id)}`;
@@ -617,6 +828,7 @@ export default function App() {
     setActiveInfoPage(null);
     setActiveAdminPage(false);
     setUnsubscribeToken(null);
+    setActiveErrorPage(null);
     setActiveTitle(null);
     if (afterLeave) {
       window.setTimeout(afterLeave, 40);
@@ -716,7 +928,11 @@ export default function App() {
     setSearchInput(value);
     if (
       value.trim().length > 0 &&
-      (activeInfoPage || activeTitle || activeAdminPage || unsubscribeToken !== null)
+      (activeInfoPage ||
+        activeTitle ||
+        activeAdminPage ||
+        unsubscribeToken !== null ||
+        activeErrorPage !== null)
     ) {
       leaveOverlayPages();
     }
@@ -736,6 +952,9 @@ export default function App() {
       if (mediaFilter === 'tv') {
         return searchResults.filter((i) => i.mediaType === 'tv');
       }
+      if (mediaFilter === 'releases') {
+        return searchResults.filter((i) => i.source === 'partner');
+      }
       return searchResults;
     }
     return trendingItems;
@@ -743,6 +962,13 @@ export default function App() {
 
   const isLoadingGrid = isSearchMode ? searchLoading : mediaFilter === 'saved' ? false : trendingLoading;
   const gridError = isSearchMode ? searchError : mediaFilter === 'saved' ? null : trendingError;
+
+  const canLoadMore =
+    !isSearchMode &&
+    mediaFilter !== 'saved' &&
+    (feedMode === 'releases' || feedMode === 'anime'
+      ? partnerHasMore
+      : trendingPage < trendingTotalPages);
 
   const activeGenreName = activeGenre
     ? GENRES.find((g) => g.id === activeGenre)?.name
@@ -755,11 +981,15 @@ export default function App() {
         ? `Поиск: «${debouncedQuery}»`
         : activeGenreName
           ? activeGenreName
-          : mediaFilter === 'tv'
-            ? 'Сериалы в тренде'
-            : mediaFilter === 'movie'
-              ? 'Фильмы в тренде'
-              : 'В тренде';
+          : mediaFilter === 'releases'
+            ? 'Наши релизы'
+            : mediaFilter === 'anime'
+              ? 'Аниме'
+              : mediaFilter === 'tv'
+                ? 'Сериалы в тренде'
+                : mediaFilter === 'movie'
+                  ? 'Фильмы в тренде'
+                  : 'В тренде';
 
   const savedIdSet = new Set(savedItems.map((i) => i.id));
 
@@ -866,8 +1096,29 @@ export default function App() {
         </div>
       </header>
 
-      {/* Main content switcher: Legal Page | Unsubscribe | Admin | Watch Page | Live Catalog */}
-      {activeInfoPage ? (
+      {/* Main content switcher: Error Page | Legal Page | Unsubscribe | Admin | Watch Page | Live Catalog */}
+      {activeErrorPage ? (
+        <main className="min-h-[65vh]">
+          <ErrorPage
+            code={activeErrorPage}
+            onBack={resetToHome}
+            onPrimaryAction={
+              activeErrorPage === '401' ? () => setAuthOpen(true) : undefined
+            }
+            primaryLabel={
+              activeErrorPage === '401' ? 'Войти по почте' : undefined
+            }
+            onRetry={
+              activeErrorPage === '500' ||
+              activeErrorPage === '503' ||
+              activeErrorPage === 'offline'
+                ? () => window.location.reload()
+                : undefined
+            }
+            onContact={() => openInfoPage('contacts')}
+          />
+        </main>
+      ) : activeInfoPage ? (
         <main className="min-h-[65vh]">
           <InfoPageView
             pageId={activeInfoPage}
@@ -1067,15 +1318,17 @@ export default function App() {
               </div>
 
               <div
-                className="flex w-fit max-w-full items-center gap-1 overflow-x-auto rounded-2xl border border-white/[0.07] bg-[#1A1A1A] p-1"
+                className="no-scrollbar flex w-fit max-w-full items-center gap-1 overflow-x-auto rounded-2xl border border-white/[0.07] bg-[#1A1A1A] p-1"
                 role="tablist"
                 aria-label="Фильтр каталога"
               >
                 {(
                   [
-                    {id: 'all', label: 'Все'},
+                    {id: 'all', label: 'Тренды'},
                     {id: 'movie', label: 'Фильмы'},
                     {id: 'tv', label: 'Сериалы'},
+                    {id: 'releases', label: 'Наши релизы'},
+                    {id: 'anime', label: 'Аниме'},
                     {id: 'saved', label: `Избранное (${savedItems.length})`},
                   ] as const
                 ).map((tab) => {
@@ -1100,28 +1353,21 @@ export default function App() {
               </div>
             </div>
 
-            {gridError ? (
-              <div className="mt-8 flex flex-col items-center justify-center rounded-[24px] border border-white/[0.07] bg-[#1A1A1A] px-6 py-16 text-center">
-                <p className="font-display text-lg font-semibold text-[#F5F5F5]">
-                  Не удалось загрузить каталог
-                </p>
-                <p className="mt-1.5 max-w-md text-sm text-[#9A9A9A]">
-                  {gridError}
-                </p>
-                <button
-                  type="button"
-                  onClick={() => {
+            {gridError || (!isOnline && displayedItems.length === 0 && !isLoadingGrid) ? (
+              <div className="mt-8">
+                <ErrorPage
+                  code={!isOnline ? 'offline' : '503'}
+                  compact
+                  title={!isOnline ? undefined : 'Не удалось загрузить каталог'}
+                  description={!isOnline ? undefined : gridError ?? undefined}
+                  onRetry={() => {
                     if (isSearchMode) {
                       setSearchReloadToken((n) => n + 1);
                     } else {
                       setTrendingReloadToken((n) => n + 1);
                     }
                   }}
-                  className="mt-6 inline-flex cursor-pointer items-center gap-2 rounded-2xl bg-[#FFE01B] px-5 py-2.5 font-display text-sm font-bold text-[#0F0F0F] hover:bg-[#FFEB47]"
-                >
-                  <RefreshCw className="h-4 w-4" />
-                  Повторить
-                </button>
+                />
               </div>
             ) : isLoadingGrid ? (
               <div className="mt-6 grid grid-cols-2 gap-x-4 gap-y-7 sm:grid-cols-3 sm:gap-x-5 lg:grid-cols-5">
@@ -1172,22 +1418,18 @@ export default function App() {
                   ))}
                 </div>
 
-                {!isSearchMode &&
-                  mediaFilter !== 'saved' &&
-                  trendingPage < trendingTotalPages && (
-                    <div className="mt-10 flex justify-center">
-                      <button
-                        type="button"
-                        onClick={handleLoadMoreTrending}
-                        disabled={trendingLoadingMore}
-                        className="cursor-pointer rounded-2xl border border-white/[0.08] bg-[#1A1A1A] px-8 py-3.5 font-display text-sm font-semibold text-[#F5F5F5] transition-colors hover:bg-[#262626] disabled:opacity-60"
-                      >
-                        {trendingLoadingMore
-                          ? 'Загружаем...'
-                          : 'Загрузить ещё'}
-                      </button>
-                    </div>
-                  )}
+                {canLoadMore && (
+                  <div className="mt-10 flex justify-center">
+                    <button
+                      type="button"
+                      onClick={handleLoadMoreTrending}
+                      disabled={trendingLoadingMore}
+                      className="cursor-pointer rounded-2xl border border-white/[0.08] bg-[#1A1A1A] px-8 py-3.5 font-display text-sm font-semibold text-[#F5F5F5] transition-colors hover:bg-[#262626] disabled:opacity-60"
+                    >
+                      {trendingLoadingMore ? 'Загружаем...' : 'Загрузить ещё'}
+                    </button>
+                  </div>
+                )}
               </>
             )}
           </section>
@@ -1292,6 +1534,34 @@ export default function App() {
                 className="cursor-pointer rounded-xl px-3.5 py-2.5 text-left text-[15px] font-medium text-[#E6E6E6] transition-colors hover:bg-[#242424]"
               >
                 Сериалы
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMenuOpen(false);
+                  setMediaFilter('releases');
+                  setActiveGenre(null);
+                  setSearchInput('');
+                  setDebouncedQuery('');
+                  scrollToCatalog();
+                }}
+                className="cursor-pointer rounded-xl px-3.5 py-2.5 text-left text-[15px] font-medium text-[#E6E6E6] transition-colors hover:bg-[#242424]"
+              >
+                Наши релизы
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMenuOpen(false);
+                  setMediaFilter('anime');
+                  setActiveGenre(null);
+                  setSearchInput('');
+                  setDebouncedQuery('');
+                  scrollToCatalog();
+                }}
+                className="cursor-pointer rounded-xl px-3.5 py-2.5 text-left text-[15px] font-medium text-[#E6E6E6] transition-colors hover:bg-[#242424]"
+              >
+                Аниме
               </button>
               <button
                 type="button"

@@ -46,7 +46,7 @@ export function CatalogPosterCard({
                   {item.title}
                 </p>
                 <p className="mt-1 text-xs text-[#8A8A8A]">
-                  {item.mediaType === 'tv' ? 'Сериал' : 'Фильм'}
+                  {item.isAnime ? 'Аниме' : item.mediaType === 'tv' ? 'Сериал' : 'Фильм'}
                 </p>
               </div>
             </div>
@@ -102,7 +102,7 @@ export function CatalogPosterCard({
             </>
           )}
           <span className="truncate">
-            {item.mediaType === 'tv' ? 'Сериал' : 'Фильм'}
+            {item.isAnime ? 'Аниме' : item.mediaType === 'tv' ? 'Сериал' : 'Фильм'}
           </span>
         </div>
       </button>

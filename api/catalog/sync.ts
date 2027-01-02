@@ -9,7 +9,7 @@ import {
 
 const MAX_BATCH = 40;
 const ALLOWED_CATEGORIES = new Set(['all', 'movie', 'tv']);
-const ID_RE = /^[a-zA-Z0-9_-]{1,80}$/;
+const ID_RE = /^[a-zA-Z0-9_.-]{1,80}$/;
 
 function cleanStr(raw: unknown, maxLen: number): string {
   if (typeof raw !== 'string') return '';
@@ -65,7 +65,12 @@ export default async function handler(
     const title = cleanStr(item.title, 220);
     if (!id || !ID_RE.test(id) || !title) continue;
 
-    const source = item.source === 'vibix' ? 'vibix' : 'metadata';
+    const source =
+      item.source === 'partner'
+        ? 'partner'
+        : item.source === 'vibix'
+          ? 'vibix'
+          : 'metadata';
     const mediaType = item.mediaType === 'tv' ? 'tv' : 'movie';
     const yearNum = Number(item.year);
     const year = Number.isFinite(yearNum) && yearNum > 1890 && yearNum < 2100 ? yearNum : null;

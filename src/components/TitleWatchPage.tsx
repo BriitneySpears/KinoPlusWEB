@@ -1,12 +1,16 @@
-import {useEffect, useMemo, useState} from 'react';
+import {useEffect, useMemo, useRef, useState} from 'react';
 import {ArrowLeft, Bookmark, BookmarkCheck, Film, Loader2} from 'lucide-react';
 import {
   fetchMetadataItem,
+  fetchPartnerCatalog,
+  fetchPartnerTitle,
   fetchTrending,
   fetchVibixItem,
   fetchVibixMeta,
+  hasStreamPlayer,
   searchMetadataCatalog,
   searchVibixCatalog,
+  type AudioTrack,
   type CatalogTitle,
   type SeasonEntry,
 } from '../lib/kinoApi';
@@ -16,6 +20,7 @@ import {
   syncItemsToCatalogCache,
 } from '../lib/supabaseClient';
 import {CatalogPosterCard} from './CatalogPosterCard';
+import {StreamPlayer} from './StreamPlayer';
 import {VibixPlayer} from './VibixPlayer';
 
 interface TitleWatchPageProps {
@@ -47,8 +52,17 @@ export function TitleWatchPage({
   const [similarLoading, setSimilarLoading] = useState(false);
   const [seasons, setSeasons] = useState<SeasonEntry[]>(initialItem.seasons);
   const [voiceovers, setVoiceovers] = useState<string[]>(initialItem.voiceovers);
-  const [selectedSeason, setSelectedSeason] = useState<number>(initialSeason ?? 1);
-  const [selectedEpisode, setSelectedEpisode] = useState<number>(initialEpisode ?? 1);
+  const [selectedSeason, setSelectedSeason] = useState<number>(
+    initialSeason ?? initialItem.seasons[0]?.season ?? 1
+  );
+  const [selectedEpisode, setSelectedEpisode] = useState<number>(
+    initialEpisode ?? initialItem.seasons[0]?.episodes[0] ?? 1
+  );
+  const [selectedTrackLabel, setSelectedTrackLabel] = useState<string>('');
+  const [activePlayer, setActivePlayer] = useState<'player1' | 'player2'>(() =>
+    hasStreamPlayer(initialItem) ? 'player1' : 'player2'
+  );
+  const userPickedPlayerRef = useRef(false);
   const [posterFailed, setPosterFailed] = useState(false);
 
   useEffect(() => {
@@ -59,10 +73,13 @@ export function TitleWatchPage({
     setSelectedEpisode(
       initialEpisode ?? initialItem.seasons[0]?.episodes[0] ?? 1
     );
+    setSelectedTrackLabel('');
+    userPickedPlayerRef.current = false;
+    setActivePlayer(hasStreamPlayer(initialItem) ? 'player1' : 'player2');
     setPosterFailed(false);
   }, [initialItem.id, initialSeason, initialEpisode]);
 
-  // Enrich details + seasons/voiceovers cleanly from proxy endpoints
+  // Enrich details + Player 1 streams + Vibix metadata cleanly
   useEffect(() => {
     const controller = new AbortController();
     let active = true;
@@ -72,8 +89,46 @@ export function TitleWatchPage({
       try {
         let enriched = initialItem;
 
-        // Fetch full card from appropriate open endpoint
-        if (initialItem.source === 'vibix' && initialItem.id) {
+        const mergePartnerData = (base: CatalogTitle, partner: CatalogTitle): CatalogTitle => ({
+          ...base,
+          ...partner,
+          id: base.source === 'partner' ? partner.id : base.id,
+          source: base.source === 'partner' ? 'partner' : base.source,
+          title: partner.title || base.title,
+          originalTitle: partner.originalTitle ?? base.originalTitle,
+          year: partner.year ?? base.year,
+          rating: partner.rating ?? base.rating,
+          runtime: partner.runtime ?? base.runtime,
+          countries: partner.countries.length > 0 ? partner.countries : base.countries,
+          genres: partner.genres.length > 0 ? partner.genres : base.genres,
+          cast: partner.cast.length > 0 ? partner.cast : base.cast,
+          director: partner.director ?? base.director,
+          ageRating: partner.ageRating ?? base.ageRating,
+          description: partner.description || base.description,
+          posterUrl: partner.posterUrl ?? base.posterUrl,
+          backdropUrl: partner.backdropUrl ?? base.backdropUrl,
+          altPlayer: partner.altPlayer ?? base.altPlayer,
+          kpId: partner.kpId ?? base.kpId,
+          imdbId: partner.imdbId ?? base.imdbId,
+          seasons: partner.seasons.length > 0 ? partner.seasons : base.seasons,
+          voiceovers:
+            partner.voiceovers.length > 0 ? partner.voiceovers : base.voiceovers,
+          streamUrl: partner.streamUrl ?? base.streamUrl,
+          audioTracks:
+            partner.audioTracks && partner.audioTracks.length > 0
+              ? partner.audioTracks
+              : base.audioTracks,
+        });
+
+        if (initialItem.source === 'partner' && initialItem.id) {
+          const fullPartner = await fetchPartnerTitle(
+            initialItem.id,
+            controller.signal
+          ).catch(() => null);
+          if (fullPartner && active) {
+            enriched = mergePartnerData(enriched, fullPartner);
+          }
+        } else if (initialItem.source === 'vibix' && initialItem.id) {
           const full = await fetchVibixItem(initialItem.id, controller.signal).catch(
             () => null
           );
@@ -87,10 +142,21 @@ export function TitleWatchPage({
                 full.voiceovers.length > 0 ? full.voiceovers : enriched.voiceovers,
             };
           }
+          const lookupKey = enriched.kpId ?? enriched.imdbId ?? initialItem.id;
+          if (lookupKey && active) {
+            const partnerMatch = await fetchPartnerTitle(
+              lookupKey,
+              controller.signal
+            ).catch(() => null);
+            if (partnerMatch && active) {
+              enriched = mergePartnerData(enriched, partnerMatch);
+            }
+          }
         } else if (initialItem.source === 'metadata' && initialItem.id) {
-          const full = await fetchMetadataItem(initialItem.id, controller.signal).catch(
-            () => null
-          );
+          const full = await fetchMetadataItem(
+            initialItem.id,
+            controller.signal
+          ).catch(() => null);
           if (full && active) {
             enriched = {
               ...enriched,
@@ -100,21 +166,50 @@ export function TitleWatchPage({
               imdbId: full.imdbId ?? enriched.imdbId,
             };
           }
+          const lookupKey = enriched.kpId ?? enriched.imdbId;
+          if (lookupKey && active) {
+            const partnerMatch = await fetchPartnerTitle(
+              lookupKey,
+              controller.signal
+            ).catch(() => null);
+            if (partnerMatch && active) {
+              enriched = mergePartnerData(enriched, partnerMatch);
+            }
+          }
         }
 
         if (!active) return;
         setItem(enriched);
-        if (enriched.seasons.length > 0) {
-          setSeasons(enriched.seasons);
-        }
-        if (enriched.voiceovers.length > 0) {
-          setVoiceovers(enriched.voiceovers);
-        }
 
-        // Fetch seasons/episodes/voiceovers via ikino.plus ext/meta
         let nextSeasons = enriched.seasons;
         let nextVoiceovers = enriched.voiceovers;
-        if (enriched.kpId || enriched.imdbId) {
+
+        if (nextSeasons.length > 0) {
+          setSeasons(nextSeasons);
+          setSelectedSeason((prev) =>
+            nextSeasons.some((s) => s.season === prev) ? prev : nextSeasons[0].season
+          );
+          const firstSeason =
+            nextSeasons.find((s) => s.season === selectedSeason) ?? nextSeasons[0];
+          if (
+            firstSeason &&
+            firstSeason.episodes.length > 0 &&
+            !firstSeason.episodes.includes(selectedEpisode)
+          ) {
+            setSelectedEpisode(firstSeason.episodes[0]);
+          }
+        }
+
+        if (nextVoiceovers.length > 0) {
+          setVoiceovers(nextVoiceovers);
+        }
+
+        if (!userPickedPlayerRef.current && hasStreamPlayer(enriched)) {
+          setActivePlayer('player1');
+        }
+
+        // Fetch fallback Vibix seasons/voiceovers only when partner seasons aren't present
+        if ((enriched.kpId || enriched.imdbId) && !hasStreamPlayer(enriched)) {
           const meta = await fetchVibixMeta(
             enriched.kpId,
             enriched.imdbId,
@@ -159,7 +254,7 @@ export function TitleWatchPage({
     };
   }, [initialItem.id]);
 
-  // Load similar titles based on primary genre (with trending fallback)
+  // Load similar titles based on primary genre (with partner/trending fallback)
   const primaryGenre = item.genres[0] ?? '';
 
   useEffect(() => {
@@ -189,9 +284,19 @@ export function TitleWatchPage({
             setSimilarLoading(false);
           }
 
-          let live = await searchVibixCatalog(primaryGenre, 18, controller.signal).catch(
-            () => []
-          );
+          const [partnerRes, vibixRes] = await Promise.all([
+            fetchPartnerCatalog(
+              {type: item.isAnime ? 'anime' : 'all', q: primaryGenre, limit: 15},
+              controller.signal
+            )
+              .then((r) => r.items)
+              .catch(() => [] as CatalogTitle[]),
+            searchVibixCatalog(primaryGenre, 16, controller.signal).catch(
+              () => [] as CatalogTitle[]
+            ),
+          ]);
+
+          let live = [...partnerRes, ...vibixRes];
           if (live.length < 4 && active) {
             const metaLive = await searchMetadataCatalog(
               primaryGenre,
@@ -209,7 +314,6 @@ export function TitleWatchPage({
           }
         }
 
-        // Fallback to trending of the same mediaType
         const cachedTrend = await fetchCachedTrending(item.mediaType, 16).catch(
           () => ({items: [] as CatalogTitle[]})
         );
@@ -224,8 +328,7 @@ export function TitleWatchPage({
           () => ({items: [] as CatalogTitle[]})
         );
         if (active) {
-          const filtered = filterUnique(liveTrend.items);
-          setSimilarItems(filtered);
+          setSimilarItems(filterUnique(liveTrend.items));
         }
       } finally {
         if (active) setSimilarLoading(false);
@@ -237,9 +340,9 @@ export function TitleWatchPage({
       active = false;
       controller.abort();
     };
-  }, [item.id, item.mediaType, primaryGenre]);
+  }, [item.id, item.mediaType, item.isAnime, primaryGenre]);
 
-  // Save to watch history in localStorage whenever user opens title or changes episode
+  // Save to watch history whenever user opens title or changes episode
   useEffect(() => {
     onRecordHistory(
       item,
@@ -253,6 +356,49 @@ export function TitleWatchPage({
       seasons.find((s) => s.season === selectedSeason) ?? seasons[0] ?? null
     );
   }, [seasons, selectedSeason]);
+
+  const currentEpisodeStream = useMemo(() => {
+    const eps = currentSeasonObj?.episodeItems;
+    if (!eps || eps.length === 0) return null;
+    return eps.find((e) => e.episode === selectedEpisode) ?? eps[0] ?? null;
+  }, [currentSeasonObj, selectedEpisode]);
+
+  const availableAudioTracks: AudioTrack[] = useMemo(() => {
+    if (currentEpisodeStream?.audioTracks && currentEpisodeStream.audioTracks.length > 0) {
+      return currentEpisodeStream.audioTracks;
+    }
+    if (item.audioTracks && item.audioTracks.length > 0) {
+      return item.audioTracks;
+    }
+    return [];
+  }, [currentEpisodeStream, item.audioTracks]);
+
+  const activeTrack = useMemo(() => {
+    if (availableAudioTracks.length === 0) return null;
+    return (
+      availableAudioTracks.find((t) => t.label === selectedTrackLabel) ??
+      availableAudioTracks[0]
+    );
+  }, [availableAudioTracks, selectedTrackLabel]);
+
+  const activeStreamUrl = useMemo(() => {
+    return activeTrack?.url ?? currentEpisodeStream?.url ?? item.streamUrl ?? null;
+  }, [activeTrack, currentEpisodeStream, item.streamUrl]);
+
+  const player1Available = useMemo(
+    () => hasStreamPlayer(item) || Boolean(activeStreamUrl),
+    [item, activeStreamUrl]
+  );
+  const player2Available = useMemo(
+    () => Boolean(item.altPlayer || item.kpId || item.imdbId),
+    [item.altPlayer, item.kpId, item.imdbId]
+  );
+
+  const showSeasonsPicker =
+    seasons.length > 0 &&
+    (item.mediaType === 'tv' ||
+      seasons.length > 1 ||
+      (seasons[0]?.episodes.length ?? 0) > 1);
 
   const handleSeasonSelect = (seasonNum: number) => {
     setSelectedSeason(seasonNum);
@@ -328,7 +474,9 @@ export function TitleWatchPage({
               <span aria-hidden="true">·</span>
             </>
           )}
-          <span>{item.mediaType === 'tv' ? 'Сериал' : 'Фильм'}</span>
+          <span>
+            {item.isAnime ? 'Аниме' : item.mediaType === 'tv' ? 'Сериал' : 'Фильм'}
+          </span>
           {item.runtime && (
             <>
               <span aria-hidden="true">·</span>
@@ -344,22 +492,116 @@ export function TitleWatchPage({
         </div>
       </div>
 
-      {/* Vibix player container */}
-      <div className="mt-6">
-        <VibixPlayer
-          altPlayer={item.altPlayer}
-          kpId={item.kpId}
-          imdbId={item.imdbId}
-          mediaType={item.mediaType}
-          season={item.mediaType === 'tv' ? selectedSeason : undefined}
-          episode={item.mediaType === 'tv' ? selectedEpisode : undefined}
-          posterUrl={item.backdropUrl || item.posterUrl}
-          title={item.title}
-        />
+      {/* Player 1 / Player 2 switcher */}
+      {(player1Available || player2Available) && (
+        <div className="mt-6 flex flex-wrap items-center justify-between gap-3">
+          <div
+            className="inline-flex items-center gap-1 rounded-2xl border border-white/[0.08] bg-[#1A1A1A] p-1"
+            role="tablist"
+            aria-label="Выбор плеера"
+          >
+            {player1Available && (
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activePlayer === 'player1'}
+                onClick={() => {
+                  userPickedPlayerRef.current = true;
+                  setActivePlayer('player1');
+                }}
+                className={`cursor-pointer whitespace-nowrap rounded-xl px-4 py-2 font-display text-sm font-semibold transition-colors ${
+                  activePlayer === 'player1'
+                    ? 'bg-[#FFE01B] text-[#0F0F0F]'
+                    : 'text-[#B5B5B5] hover:text-white'
+                }`}
+              >
+                Плеер 1
+              </button>
+            )}
+            {player2Available && (
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activePlayer === 'player2'}
+                onClick={() => {
+                  userPickedPlayerRef.current = true;
+                  setActivePlayer('player2');
+                }}
+                className={`cursor-pointer whitespace-nowrap rounded-xl px-4 py-2 font-display text-sm font-semibold transition-colors ${
+                  activePlayer === 'player2'
+                    ? 'bg-[#FFE01B] text-[#0F0F0F]'
+                    : 'text-[#B5B5B5] hover:text-white'
+                }`}
+              >
+                Плеер 2
+              </button>
+            )}
+          </div>
+
+          {activePlayer === 'player1' &&
+            currentEpisodeStream?.title &&
+            showSeasonsPicker && (
+              <p className="truncate text-sm text-[#9A9A9A]">
+                {selectedEpisode} серия — {currentEpisodeStream.title}
+              </p>
+            )}
+        </div>
+      )}
+
+      {/* Active Player surface */}
+      <div className="mt-3.5">
+        {activePlayer === 'player1' && player1Available ? (
+          <StreamPlayer
+            url={activeStreamUrl}
+            posterUrl={item.backdropUrl || item.posterUrl}
+            title={`${item.title}-${selectedSeason}-${selectedEpisode}`}
+          />
+        ) : (
+          <VibixPlayer
+            altPlayer={item.altPlayer}
+            kpId={item.kpId}
+            imdbId={item.imdbId}
+            mediaType={item.mediaType}
+            season={item.mediaType === 'tv' ? selectedSeason : undefined}
+            episode={item.mediaType === 'tv' ? selectedEpisode : undefined}
+            posterUrl={item.backdropUrl || item.posterUrl}
+            title={item.title}
+          />
+        )}
       </div>
 
-      {/* Season & Episode picker for series */}
-      {item.mediaType === 'tv' && seasons.length > 0 && (
+      {/* Audio tracks selector for Player 1 */}
+      {activePlayer === 'player1' && availableAudioTracks.length > 0 && (
+        <section className="mt-5 rounded-[22px] border border-white/[0.08] bg-[#1A1A1A] p-4 sm:p-5">
+          <div className="flex flex-wrap items-center gap-3">
+            <span className="font-display text-sm font-bold text-[#F5F5F5]">
+              Озвучка:
+            </span>
+            <div className="flex flex-wrap gap-2">
+              {availableAudioTracks.map((track) => {
+                const isSelected = activeTrack?.label === track.label;
+                return (
+                  <button
+                    key={`${track.label}-${track.url}`}
+                    type="button"
+                    onClick={() => setSelectedTrackLabel(track.label)}
+                    className={`cursor-pointer whitespace-nowrap rounded-xl px-3.5 py-1.5 text-sm font-medium transition-colors ${
+                      isSelected
+                        ? 'bg-[#FFE01B] font-bold text-[#0F0F0F]'
+                        : 'bg-[#262626] text-[#D4D4D4] hover:bg-[#323232] hover:text-white'
+                    }`}
+                  >
+                    {track.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </section>
+      )}
+
+      {/* Season & Episode picker for series & multi-episode anime */}
+      {showSeasonsPicker && (
         <section className="mt-6 rounded-[22px] border border-white/[0.08] bg-[#1A1A1A] p-5 sm:p-6">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <h2 className="font-display text-lg font-bold text-[#F5F5F5]">
@@ -414,13 +656,14 @@ export function TitleWatchPage({
         </section>
       )}
 
-      {/* Voiceovers note if available */}
-      {voiceovers.length > 0 && (
-        <div className="mt-5 text-sm text-[#9A9A9A]">
-          <span className="font-medium text-[#D4D4D4]">Озвучки: </span>
-          {voiceovers.join(' · ')}
-        </div>
-      )}
+      {/* Voiceovers note if available when using Player 2 or without explicit tracks */}
+      {voiceovers.length > 0 &&
+        (activePlayer !== 'player1' || availableAudioTracks.length === 0) && (
+          <div className="mt-5 text-sm text-[#9A9A9A]">
+            <span className="font-medium text-[#D4D4D4]">Озвучки: </span>
+            {voiceovers.join(' · ')}
+          </div>
+        )}
 
       {/* Details & poster below player */}
       <section className="mt-8 grid grid-cols-1 gap-8 rounded-[24px] border border-white/[0.08] bg-[#1A1A1A] p-6 sm:p-8 md:grid-cols-[200px_1fr]">
@@ -443,7 +686,7 @@ export function TitleWatchPage({
         <div className="flex flex-col">
           <div className="flex items-center gap-3">
             <h2 className="font-display text-xl font-bold text-[#F5F5F5]">
-              О фильме
+              О тайтле
             </h2>
             {detailsLoading && (
               <Loader2 className="h-4 w-4 animate-spin text-[#9A9A9A]" />
