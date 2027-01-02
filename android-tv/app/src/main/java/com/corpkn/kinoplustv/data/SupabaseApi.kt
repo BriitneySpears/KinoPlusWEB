@@ -209,7 +209,7 @@ object SupabaseApi {
                         add(
                             WatchHistoryItem(
                                 id = id,
-                                source = if (obj.optString("source") == "vibix") "vibix" else "metadata",
+                                source = if (obj.optString("source") == "partner") "partner" else "metadata",
                                 mediaType = if (obj.optString("media_type") == "tv") "tv" else "movie",
                                 title = title,
                                 year = obj.optInt("year", 0).takeIf { it > 1890 },
@@ -251,5 +251,88 @@ object SupabaseApi {
             .post(body.toString().toRequestBody(JSON_TYPE))
             .build()
         runCatching { KinoApi.httpClient.newCall(req).execute().close() }
+    }
+
+    // --- Multi-Profile ("Кто смотрит?") CRUD ---
+
+    suspend fun loadUserProfiles(session: UserSession): List<UserSubProfile> = withContext(Dispatchers.IO) {
+        if (!isConfigured) return@withContext emptyList()
+        val req = Request.Builder()
+            .url("$supabaseUrl/rest/v1/user_profiles?user_id=eq.${enc(session.userId)}&select=id,user_id,name,avatar_color,is_kids,sort_order&order=sort_order.asc,created_at.asc&limit=6")
+            .header("apikey", publishableKey)
+            .header("Authorization", "Bearer ${session.accessToken}")
+            .get()
+            .build()
+        runCatching {
+            KinoApi.httpClient.newCall(req).execute().use { res ->
+                if (!res.isSuccessful) return@use emptyList()
+                val arr = JSONArray(res.body?.string().orEmpty())
+                buildList {
+                    for (i in 0 until arr.length()) {
+                        UserSubProfile.fromJson(arr.optJSONObject(i))?.let(::add)
+                    }
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    suspend fun createUserProfile(
+        session: UserSession,
+        name: String,
+        avatarColor: String,
+        isKids: Boolean,
+        sortOrder: Int,
+    ): Result<UserSubProfile> = withContext(Dispatchers.IO) {
+        runCatching {
+            if (!isConfigured) throw IllegalStateException("Supabase не настроен в этой сборке")
+            val cleanName = name.trim().take(24)
+            if (cleanName.isEmpty()) throw IllegalStateException("Введите имя профиля")
+            val body = JSONObject().apply {
+                put("user_id", session.userId)
+                put("name", cleanName)
+                put("avatar_color", sanitizeProfileColorHex(avatarColor))
+                put("is_kids", isKids)
+                put("sort_order", sortOrder.coerceAtLeast(0))
+                put("updated_at", isoNow())
+            }
+            val req = Request.Builder()
+                .url("$supabaseUrl/rest/v1/user_profiles?select=id,user_id,name,avatar_color,is_kids,sort_order")
+                .header("apikey", publishableKey)
+                .header("Authorization", "Bearer ${session.accessToken}")
+                .header("Prefer", "return=representation")
+                .post(body.toString().toRequestBody(JSON_TYPE))
+                .build()
+            KinoApi.httpClient.newCall(req).execute().use { res ->
+                val text = res.body?.string().orEmpty()
+                if (!res.isSuccessful) {
+                    val msg = if (text.contains("Максимум 6")) {
+                        "Можно создать не более 6 профилей"
+                    } else {
+                        "Не удалось сохранить профиль (${res.code})"
+                    }
+                    throw IllegalStateException(msg)
+                }
+                val arr = JSONArray(text)
+                UserSubProfile.fromJson(arr.optJSONObject(0))
+                    ?: throw IllegalStateException("Не удалось прочитать созданный профиль")
+            }
+        }
+    }
+
+    suspend fun deleteUserProfile(session: UserSession, profileId: String): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            if (!isConfigured) throw IllegalStateException("Supabase не настроен в этой сборке")
+            val req = Request.Builder()
+                .url("$supabaseUrl/rest/v1/user_profiles?id=eq.${enc(profileId)}&user_id=eq.${enc(session.userId)}")
+                .header("apikey", publishableKey)
+                .header("Authorization", "Bearer ${session.accessToken}")
+                .delete()
+                .build()
+            KinoApi.httpClient.newCall(req).execute().use { res ->
+                if (!res.isSuccessful) {
+                    throw IllegalStateException("Не удалось удалить профиль (${res.code})")
+                }
+            }
+        }
     }
 }

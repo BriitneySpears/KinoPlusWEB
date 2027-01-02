@@ -5,20 +5,32 @@ import type {CatalogTitle} from '../lib/kinoApi';
 interface CatalogPosterCardProps {
   item: CatalogTitle;
   isSaved: boolean;
+  priority?: boolean;
   onOpen: (item: CatalogTitle) => void;
   onToggleSave: (item: CatalogTitle) => void;
+  onPrefetch?: (item: CatalogTitle) => void;
 }
 
 export function CatalogPosterCard({
   item,
   isSaved,
+  priority = false,
   onOpen,
   onToggleSave,
+  onPrefetch,
 }: CatalogPosterCardProps) {
   const [imgFailed, setImgFailed] = useState(false);
 
+  const handlePrefetch = () => {
+    onPrefetch?.(item);
+  };
+
   return (
-    <article className="group flex flex-col">
+    <article
+      className="group flex flex-col"
+      onMouseEnter={handlePrefetch}
+      onFocus={handlePrefetch}
+    >
       <div className="relative aspect-[2/3] w-full overflow-hidden rounded-[20px] bg-[#1A1A1A]">
         <button
           type="button"
@@ -31,7 +43,9 @@ export function CatalogPosterCard({
               src={item.posterUrl}
               alt={`Постер: ${item.title}`}
               referrerPolicy="no-referrer"
-              loading="lazy"
+              loading={priority ? 'eager' : 'lazy'}
+              decoding="async"
+              fetchPriority={priority ? 'high' : 'auto'}
               onError={() => setImgFailed(true)}
               className="h-full w-full object-cover transition-transform duration-200 ease-out group-hover:scale-[1.03]"
             />

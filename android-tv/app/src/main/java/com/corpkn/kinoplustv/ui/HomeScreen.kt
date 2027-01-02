@@ -38,7 +38,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.corpkn.kinoplustv.data.CatalogTitle
 import com.corpkn.kinoplustv.data.TV_GENRES
+import com.corpkn.kinoplustv.data.TvProfileMode
 import com.corpkn.kinoplustv.data.UserSession
+import com.corpkn.kinoplustv.data.UserSubProfile
 import com.corpkn.kinoplustv.data.WatchHistoryItem
 import com.corpkn.kinoplustv.theme.KinoColors
 
@@ -49,11 +51,12 @@ fun HomeScreen(
     onSearchSubmit: () -> Unit,
     activeGenreId: String?,
     onGenreClick: (String) -> Unit,
-    mediaFilter: String, // "all" | "movie" | "tv" | "saved"
+    mediaFilter: String, // "all" | "movie" | "tv" | "partner" | "anime" | "saved"
     onFilterChange: (String) -> Unit,
     session: UserSession?,
-    onOpenAuth: () -> Unit,
-    onSignOut: () -> Unit,
+    profileMode: TvProfileMode,
+    activeSubProfile: UserSubProfile?,
+    onOpenProfiles: () -> Unit,
     watchHistory: List<WatchHistoryItem>,
     onResumeHistory: (WatchHistoryItem) -> Unit,
     displayedItems: List<CatalogTitle>,
@@ -138,18 +141,18 @@ fun HomeScreen(
                     )
                 }
 
-                if (session != null) {
-                    TvButton(
-                        label = session.displayName.take(14),
-                        onClick = onSignOut
-                    )
-                } else {
-                    TvButton(
-                        label = "Войти",
-                        accent = true,
-                        onClick = onOpenAuth
-                    )
+                val isKidsActive = profileMode == TvProfileMode.KIDS || activeSubProfile?.isKids == true
+                val profileLabel = when {
+                    activeSubProfile != null -> activeSubProfile.name.take(14)
+                    profileMode == TvProfileMode.KIDS -> "Kids 0–12+"
+                    profileMode == TvProfileMode.ACCOUNT && session != null -> session.displayName.take(14)
+                    else -> "Гость"
                 }
+                TvButton(
+                    label = profileLabel,
+                    accent = isKidsActive,
+                    onClick = onOpenProfiles
+                )
             }
         }
 
@@ -205,27 +208,31 @@ fun HomeScreen(
 
         // Catalog heading + filter tabs
         item {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
+            Column(
+                verticalArrangement = Arrangement.spacedBy(12.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Text(
                     text = heading,
                     color = KinoColors.TextPrimary,
                     fontSize = 22.sp,
-                    fontWeight = FontWeight.Bold
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1
                 )
 
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    TvButton(label = "Все", selected = mediaFilter == "all", onClick = { onFilterChange("all") })
-                    TvButton(label = "Фильмы", selected = mediaFilter == "movie", onClick = { onFilterChange("movie") })
-                    TvButton(label = "Сериалы", selected = mediaFilter == "tv", onClick = { onFilterChange("tv") })
-                    TvButton(
-                        label = "Избранное (${savedIdSet.size})",
-                        selected = mediaFilter == "saved",
-                        onClick = { onFilterChange("saved") }
-                    )
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    item { TvButton(label = "Тренды", selected = mediaFilter == "all", onClick = { onFilterChange("all") }) }
+                    item { TvButton(label = "Фильмы", selected = mediaFilter == "movie", onClick = { onFilterChange("movie") }) }
+                    item { TvButton(label = "Сериалы", selected = mediaFilter == "tv", onClick = { onFilterChange("tv") }) }
+                    item { TvButton(label = "Наши релизы", selected = mediaFilter == "partner", onClick = { onFilterChange("partner") }) }
+                    item { TvButton(label = "Аниме", selected = mediaFilter == "anime", onClick = { onFilterChange("anime") }) }
+                    item {
+                        TvButton(
+                            label = "Избранное (${savedIdSet.size})",
+                            selected = mediaFilter == "saved",
+                            onClick = { onFilterChange("saved") }
+                        )
+                    }
                 }
             }
         }

@@ -448,31 +448,122 @@ export function normalizeMetadataItem(raw: Record<string, unknown>): CatalogTitl
   };
 }
 
-async function fetchJson<T>(url: string, signal?: AbortSignal): Promise<T> {
-  const res = await fetch(url, {
-    method: 'GET',
-    mode: 'cors',
-    credentials: 'omit',
-    signal,
-  });
-  const text = await res.text();
-  let data: unknown = null;
-  try {
-    data = text ? JSON.parse(text) : null;
-  } catch {
-    data = null;
+interface CacheEntry {
+  data: unknown;
+  expiresAt: number;
+}
+
+const DEFAULT_CACHE_TTL_MS = 5 * 60 * 1000;
+const DETAIL_CACHE_TTL_MS = 15 * 60 * 1000;
+const REQUEST_TIMEOUT_MS = 10_000;
+const MAX_CACHE_ENTRIES = 250;
+
+const responseCache = new Map<string, CacheEntry>();
+const inflightRequests = new Map<string, Promise<unknown>>();
+
+function setCacheEntry(key: string, data: unknown, ttlMs: number): void {
+  if (responseCache.size >= MAX_CACHE_ENTRIES) {
+    const oldestKey = responseCache.keys().next().value;
+    if (oldestKey) responseCache.delete(oldestKey);
   }
-  if (!res.ok) {
-    const serverMsg =
-      data && typeof data === 'object' && 'error' in data
-        ? String((data as Record<string, unknown>).error)
-        : '';
-    throw new Error(serverMsg || `Ошибка загрузки (${res.status})`);
+  responseCache.set(key, {data, expiresAt: Date.now() + ttlMs});
+}
+
+async function fetchJson<T>(
+  url: string,
+  _signal?: AbortSignal,
+  ttlMs = DEFAULT_CACHE_TTL_MS
+): Promise<T> {
+  const now = Date.now();
+  const cached = responseCache.get(url);
+  if (cached && cached.expiresAt > now) {
+    return cached.data as T;
   }
-  if (data === null) {
-    throw new Error('Сервер вернул пустой или некорректный ответ');
+
+  const inflight = inflightRequests.get(url);
+  if (inflight) {
+    return inflight as Promise<T>;
   }
-  return data as T;
+
+  const requestPromise = (async (): Promise<T> => {
+    const timeoutController = new AbortController();
+    const timer = window.setTimeout(() => timeoutController.abort(), REQUEST_TIMEOUT_MS);
+    try {
+      const res = await fetch(url, {
+        method: 'GET',
+        mode: 'cors',
+        credentials: 'omit',
+        signal: timeoutController.signal,
+      });
+      const text = await res.text();
+      let data: unknown = null;
+      try {
+        data = text ? JSON.parse(text) : null;
+      } catch {
+        data = null;
+      }
+      if (!res.ok) {
+        const serverMsg =
+          data && typeof data === 'object' && 'error' in data
+            ? String((data as Record<string, unknown>).error)
+            : '';
+        throw new Error(serverMsg || `Ошибка загрузки (${res.status})`);
+      }
+      if (data === null) {
+        throw new Error('Сервер вернул пустой или некорректный ответ');
+      }
+      setCacheEntry(url, data, ttlMs);
+      return data as T;
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        throw new Error('Сервер отвечает слишком долго. Попробуйте ещё раз.');
+      }
+      throw err;
+    } finally {
+      window.clearTimeout(timer);
+      inflightRequests.delete(url);
+    }
+  })();
+
+  inflightRequests.set(url, requestPromise);
+  return requestPromise;
+}
+
+export function buildTitleShareUrl(
+  item: CatalogTitle,
+  season?: number,
+  episode?: number
+): string {
+  const origin =
+    typeof window !== 'undefined' ? window.location.origin : 'https://corpkn.com';
+  const base = `${origin}/#/watch/${item.source}/${encodeURIComponent(item.id)}`;
+  if (
+    item.mediaType === 'tv' &&
+    typeof season === 'number' &&
+    season > 0 &&
+    typeof episode === 'number' &&
+    episode > 0
+  ) {
+    return `${base}?s=${season}&e=${episode}`;
+  }
+  return base;
+}
+
+export function prefetchTitle(item: CatalogTitle): void {
+  if (!item?.id) return;
+  if (item.source === 'partner') {
+    void fetchPartnerTitle(item.id).catch(() => undefined);
+    return;
+  }
+  if (item.source === 'vibix') {
+    void fetchVibixItem(item.id).catch(() => undefined);
+  } else {
+    void fetchMetadataItem(item.id).catch(() => undefined);
+  }
+  const lookupKey = item.kpId ?? item.imdbId;
+  if (lookupKey) {
+    void fetchPartnerTitle(lookupKey).catch(() => undefined);
+  }
 }
 
 export async function fetchTrending(
@@ -589,7 +680,11 @@ export async function fetchPartnerTitle(
   const data = await fetchJson<{
     found?: boolean;
     item?: Record<string, unknown>;
-  }>(`${API_BASE}/partner/title/${encodeURIComponent(clean)}`, signal);
+  }>(
+    `${API_BASE}/partner/title/${encodeURIComponent(clean)}`,
+    signal,
+    DETAIL_CACHE_TTL_MS
+  );
 
   if (data.found === false || !data.item) return null;
   return normalizePartnerItem(data.item);
@@ -679,7 +774,8 @@ export async function fetchVibixItem(
 ): Promise<CatalogTitle | null> {
   const data = await fetchJson<{item?: Record<string, unknown>}>(
     `${API_BASE}/ext/item/${encodeURIComponent(id)}`,
-    signal
+    signal,
+    DETAIL_CACHE_TTL_MS
   );
   return data.item ? normalizeVibixItem(data.item) : null;
 }
@@ -690,7 +786,8 @@ export async function fetchMetadataItem(
 ): Promise<CatalogTitle | null> {
   const data = await fetchJson<{item?: Record<string, unknown>}>(
     `${API_BASE}/metadata/item/${encodeURIComponent(id)}`,
-    signal
+    signal,
+    DETAIL_CACHE_TTL_MS
   );
   return data.item ? normalizeMetadataItem(data.item) : null;
 }
@@ -707,7 +804,8 @@ export async function resolveVibixPlayer(
 
   const data = await fetchJson<{found?: boolean; alt_player?: AltPlayerData | null}>(
     `${API_BASE}/ext/resolve?${params.toString()}`,
-    signal
+    signal,
+    DETAIL_CACHE_TTL_MS
   );
   return {
     found: Boolean(data.found),
@@ -732,7 +830,7 @@ export async function fetchVibixMeta(
     found?: boolean;
     seasons?: unknown;
     voiceovers?: unknown;
-  }>(`${API_BASE}/ext/meta?${params.toString()}`, signal);
+  }>(`${API_BASE}/ext/meta?${params.toString()}`, signal, DETAIL_CACHE_TTL_MS);
 
   return {
     found: Boolean(data.found),

@@ -331,7 +331,13 @@ fun TvPosterCard(
 
         val metaParts = buildList {
             item.year?.let { add(it.toString()) }
-            add(if (item.isTv) "Сериал" else "Фильм")
+            add(
+                when {
+                    item.isAnime -> "Аниме"
+                    item.isTv -> "Сериал"
+                    else -> "Фильм"
+                }
+            )
         }
         Text(
             text = metaParts.joinToString(" · "),

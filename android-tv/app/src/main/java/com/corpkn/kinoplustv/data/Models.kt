@@ -4,36 +4,59 @@ import androidx.compose.ui.graphics.Color
 import org.json.JSONArray
 import org.json.JSONObject
 
-data class AltPlayerData(
-    val publisherId: String? = null,
-    val dataType: String? = null,
-    val dataId: String? = null,
-    val embedType: String? = null,
-    val embedId: String? = null,
-    val iframeUrl: String? = null,
-    val quality: String? = null,
+data class AudioTrack(
+    val label: String,
+    val url: String,
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
-        publisherId?.let { put("publisher_id", it) }
-        dataType?.let { put("data_type", it) }
-        dataId?.let { put("data_id", it) }
-        embedType?.let { put("embed_type", it) }
-        embedId?.let { put("embed_id", it) }
-        iframeUrl?.let { put("iframe_url", it) }
-        quality?.let { put("quality", it) }
+        put("label", label)
+        put("url", url)
     }
 
     companion object {
-        fun fromJson(obj: JSONObject?): AltPlayerData? {
+        fun fromJson(obj: JSONObject?): AudioTrack? {
             if (obj == null) return null
-            return AltPlayerData(
-                publisherId = obj.optCleanString("publisher_id"),
-                dataType = obj.optCleanString("data_type"),
-                dataId = obj.optCleanString("data_id"),
-                embedType = obj.optCleanString("embed_type"),
-                embedId = obj.optCleanString("embed_id"),
-                iframeUrl = sanitizeHttpUrl(obj.optCleanString("iframe_url")),
-                quality = obj.optCleanString("quality"),
+            val url = sanitizeHttpUrl(
+                obj.optCleanString("url")
+                    ?: obj.optCleanString("stream_url")
+                    ?: obj.optCleanString("src")
+            ) ?: return null
+            val label = obj.optCleanString("label")
+                ?: obj.optCleanString("title")
+                ?: obj.optCleanString("name")
+                ?: obj.optCleanString("voiceover")
+                ?: "Озвучка"
+            return AudioTrack(label = label, url = url)
+        }
+    }
+}
+
+data class EpisodeStreamEntry(
+    val episode: Int,
+    val title: String? = null,
+    val url: String? = null,
+    val audioTracks: List<AudioTrack> = emptyList(),
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("episode", episode)
+        title?.let { put("title", it) }
+        url?.let { put("url", it) }
+        put("audioTracks", JSONArray().apply { audioTracks.forEach { put(it.toJson()) } })
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject?): EpisodeStreamEntry? {
+            if (obj == null) return null
+            val ep = obj.optInt("episode", 0)
+            if (ep <= 0) return null
+            val tracks = obj.optJSONArray("audioTracks").toAudioTrackList()
+            val url = sanitizeHttpUrl(obj.optCleanString("url")) ?: tracks.firstOrNull()?.url
+            if (url == null && tracks.isEmpty()) return null
+            return EpisodeStreamEntry(
+                episode = ep,
+                title = obj.optCleanString("title"),
+                url = url,
+                audioTracks = tracks,
             )
         }
     }
@@ -42,10 +65,14 @@ data class AltPlayerData(
 data class SeasonEntry(
     val season: Int,
     val episodes: List<Int>,
+    val episodeItems: List<EpisodeStreamEntry> = emptyList(),
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("season", season)
         put("episodes", JSONArray(episodes))
+        if (episodeItems.isNotEmpty()) {
+            put("episodeItems", JSONArray().apply { episodeItems.forEach { put(it.toJson()) } })
+        }
     }
 
     companion object {
@@ -58,15 +85,29 @@ data class SeasonEntry(
                 val n = epsArr.optInt(i, 0)
                 if (n > 0) eps.add(n)
             }
-            return if (eps.isNotEmpty()) SeasonEntry(s, eps.distinct().sorted()) else null
+            val items = mutableListOf<EpisodeStreamEntry>()
+            val itemsArr = obj.optJSONArray("episodeItems")
+            if (itemsArr != null) {
+                for (i in 0 until itemsArr.length()) {
+                    EpisodeStreamEntry.fromJson(itemsArr.optJSONObject(i))?.let(items::add)
+                }
+            }
+            return if (eps.isNotEmpty()) {
+                SeasonEntry(
+                    season = s,
+                    episodes = eps.distinct().sorted(),
+                    episodeItems = items.sortedBy { it.episode },
+                )
+            } else null
         }
     }
 }
 
 data class CatalogTitle(
     val id: String,
-    val source: String, // "vibix" | "metadata"
+    val source: String, // "partner" | "metadata"
     val mediaType: String, // "movie" | "tv"
+    val isAnime: Boolean = false,
     val title: String,
     val originalTitle: String? = null,
     val year: Int? = null,
@@ -82,16 +123,23 @@ data class CatalogTitle(
     val backdropUrl: String? = null,
     val kpId: String? = null,
     val imdbId: String? = null,
-    val altPlayer: AltPlayerData? = null,
     val seasons: List<SeasonEntry> = emptyList(),
     val voiceovers: List<String> = emptyList(),
+    val streamUrl: String? = null,
+    val audioTracks: List<AudioTrack> = emptyList(),
 ) {
     val isTv: Boolean get() = mediaType == "tv"
+
+    val hasStreamPlayer: Boolean
+        get() = !streamUrl.isNullOrBlank() ||
+            audioTracks.isNotEmpty() ||
+            seasons.any { s -> s.episodeItems.any { !it.url.isNullOrBlank() || it.audioTracks.isNotEmpty() } }
 
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id)
         put("source", source)
         put("mediaType", mediaType)
+        put("isAnime", isAnime)
         put("title", title)
         originalTitle?.let { put("originalTitle", it) }
         year?.let { put("year", it) }
@@ -107,9 +155,12 @@ data class CatalogTitle(
         backdropUrl?.let { put("backdropUrl", it) }
         kpId?.let { put("kpId", it) }
         imdbId?.let { put("imdbId", it) }
-        altPlayer?.let { put("altPlayer", it.toJson()) }
         put("seasons", JSONArray().apply { seasons.forEach { put(it.toJson()) } })
         put("voiceovers", JSONArray(voiceovers))
+        streamUrl?.let { put("streamUrl", it) }
+        if (audioTracks.isNotEmpty()) {
+            put("audioTracks", JSONArray().apply { audioTracks.forEach { put(it.toJson()) } })
+        }
     }
 
     companion object {
@@ -123,10 +174,13 @@ data class CatalogTitle(
                     seasonsArr.optJSONObject(i)?.let { SeasonEntry.fromJson(it)?.let(seasons::add) }
                 }
             }
+            val rawSource = obj.optString("source")
+            val normalizedSource = if (rawSource == "partner") "partner" else "metadata"
             return CatalogTitle(
                 id = id,
-                source = if (obj.optString("source") == "vibix") "vibix" else "metadata",
+                source = normalizedSource,
                 mediaType = if (obj.optString("mediaType") == "tv") "tv" else "movie",
+                isAnime = obj.optBoolean("isAnime", false),
                 title = title,
                 originalTitle = obj.optCleanString("originalTitle"),
                 year = obj.optInt("year", 0).takeIf { it > 1890 },
@@ -142,9 +196,10 @@ data class CatalogTitle(
                 backdropUrl = sanitizeHttpUrl(obj.optCleanString("backdropUrl")),
                 kpId = obj.optCleanString("kpId"),
                 imdbId = obj.optCleanString("imdbId"),
-                altPlayer = AltPlayerData.fromJson(obj.optJSONObject("altPlayer")),
                 seasons = seasons,
                 voiceovers = obj.optJSONArray("voiceovers").toStringList(),
+                streamUrl = sanitizeHttpUrl(obj.optCleanString("streamUrl")),
+                audioTracks = obj.optJSONArray("audioTracks").toAudioTrackList(),
             )
         }
     }
@@ -192,9 +247,10 @@ data class WatchHistoryItem(
         fun fromJson(obj: JSONObject): WatchHistoryItem? {
             val id = obj.optCleanString("id") ?: return null
             val title = obj.optCleanString("title") ?: return null
+            val rawSource = obj.optString("source")
             return WatchHistoryItem(
                 id = id,
-                source = if (obj.optString("source") == "vibix") "vibix" else "metadata",
+                source = if (rawSource == "partner") "partner" else "metadata",
                 mediaType = if (obj.optString("mediaType") == "tv") "tv" else "movie",
                 title = title,
                 year = obj.optInt("year", 0).takeIf { it > 1890 },
@@ -259,6 +315,97 @@ val TV_GENRES = listOf(
     GenreItem("detective", "Детективы", "Тайны и расследования", Color(0xFF8B7AE8), Color(0xFF131024), Color(0x33FFFFFF)),
 )
 
+enum class TvProfileMode {
+    GUEST,
+    KIDS,
+    ACCOUNT,
+}
+
+val PROFILE_AVATAR_HEX_COLORS = listOf(
+    "#FFE01B",
+    "#19A7D6",
+    "#4BC47C",
+    "#F06A2E",
+    "#D457C7",
+    "#8B7AE8",
+)
+
+private val HEX_COLOR_REGEX = Regex("^#[0-9A-Fa-f]{6}$")
+
+fun sanitizeProfileColorHex(raw: String?): String {
+    val trimmed = raw?.trim().orEmpty()
+    return if (HEX_COLOR_REGEX.matches(trimmed)) trimmed.uppercase() else PROFILE_AVATAR_HEX_COLORS.first()
+}
+
+fun parseHexColor(hex: String?): Color {
+    val safe = sanitizeProfileColorHex(hex)
+    return runCatching {
+        Color(android.graphics.Color.parseColor(safe))
+    }.getOrDefault(Color(0xFFFFE01B))
+}
+
+fun onColorForHex(hex: String?): Color {
+    return when (sanitizeProfileColorHex(hex)) {
+        "#FFE01B", "#4BC47C" -> Color(0xFF0F0F0F)
+        else -> Color(0xFFFFFFFF)
+    }
+}
+
+data class UserSubProfile(
+    val id: String,
+    val userId: String,
+    val name: String,
+    val avatarColor: String = "#FFE01B",
+    val isKids: Boolean = false,
+    val sortOrder: Int = 0,
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("id", id)
+        put("userId", userId)
+        put("name", name)
+        put("avatarColor", sanitizeProfileColorHex(avatarColor))
+        put("isKids", isKids)
+        put("sortOrder", sortOrder)
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject?): UserSubProfile? {
+            if (obj == null) return null
+            val id = obj.optCleanString("id") ?: return null
+            val userId = obj.optCleanString("userId")
+                ?: obj.optCleanString("user_id")
+                ?: return null
+            val name = obj.optCleanString("name")?.take(24) ?: return null
+            val color = sanitizeProfileColorHex(
+                obj.optCleanString("avatarColor") ?: obj.optCleanString("avatar_color")
+            )
+            val isKids = obj.optBoolean("isKids", obj.optBoolean("is_kids", false))
+            val sortOrder = obj.optInt("sortOrder", obj.optInt("sort_order", 0))
+            return UserSubProfile(
+                id = id,
+                userId = userId,
+                name = name,
+                avatarColor = color,
+                isKids = isKids,
+                sortOrder = sortOrder,
+            )
+        }
+    }
+}
+
+private val BLOCKED_KIDS_RATINGS = setOf("16+", "17+", "18+", "21+", "R", "NC-17", "TV-MA")
+private val BLOCKED_KIDS_GENRES = setOf("ужасы", "horror", "эротика", "триллер", "thriller", "криминал", "crime")
+
+fun CatalogTitle.isKidsSafe(): Boolean {
+    val age = ageRating?.trim()?.uppercase().orEmpty()
+    if (age.isNotEmpty() && age in BLOCKED_KIDS_RATINGS) return false
+    val ageNum = age.trimEnd('+').toIntOrNull()
+    if (ageNum != null && ageNum > 12) return false
+    val lowerGenres = genres.map { it.lowercase() }
+    if (lowerGenres.any { g -> BLOCKED_KIDS_GENRES.any { b -> g.contains(b) } }) return false
+    return true
+}
+
 fun sanitizeHttpUrl(raw: String?): String? {
     if (raw.isNullOrBlank()) return null
     val trimmed = raw.trim()
@@ -290,4 +437,24 @@ fun JSONArray?.toStringList(): List<String> {
         if (text.isNotEmpty()) out.add(text)
     }
     return out
+}
+
+fun JSONArray?.toAudioTrackList(): List<AudioTrack> {
+    if (this == null) return emptyList()
+    val out = mutableListOf<AudioTrack>()
+    for (i in 0 until length()) {
+        val obj = optJSONObject(i) ?: continue
+        val url = sanitizeHttpUrl(
+            obj.optCleanString("url")
+                ?: obj.optCleanString("stream_url")
+                ?: obj.optCleanString("src")
+        ) ?: continue
+        val label = obj.optCleanString("label")
+            ?: obj.optCleanString("title")
+            ?: obj.optCleanString("name")
+            ?: obj.optCleanString("voiceover")
+            ?: "Озвучка ${i + 1}"
+        out.add(AudioTrack(label = label, url = url))
+    }
+    return out.distinctBy { "${it.label}|${it.url}" }
 }

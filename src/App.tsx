@@ -19,6 +19,12 @@ import {InfoPageView} from './components/InfoPageView';
 import {NewsletterAdminPage} from './components/NewsletterAdminPage';
 import {UnsubscribePage} from './components/UnsubscribePage';
 import {ErrorPage, type ErrorPageCode} from './components/ErrorPage';
+import {
+  ProfileDrawerSection,
+  getProfileAvatarClass,
+  isKidsSafeTitle,
+  type ActiveProfileKey,
+} from './components/ProfileDrawerSection';
 import {INFO_PAGE_ORDER, type InfoPageId} from './data/legalPages';
 import {GENRES, type GenreId} from './data/catalog';
 import {
@@ -29,6 +35,7 @@ import {
   fetchTrending,
   fetchVibixItem,
   mergePartnerAndVibixResults,
+  prefetchTitle,
   searchMetadataCatalog,
   searchVibixCatalog,
   type CatalogTitle,
@@ -37,17 +44,21 @@ import {
 } from './lib/kinoApi';
 import {
   clearUserWatchHistory,
+  createUserProfile,
   deleteUserFavorite,
+  deleteUserProfile,
   fetchCachedItemById,
   fetchCachedTrending,
   loadOrCreateProfile,
   loadUserFavorites,
+  loadUserProfiles,
   loadUserWatchHistory,
   searchCachedCatalog,
   supabase,
   syncItemsToCatalogCache,
   upsertUserFavorite,
   upsertUserWatchHistory,
+  type UserSubProfile,
 } from './lib/supabaseClient';
 
 type MediaFilter = 'all' | 'movie' | 'tv' | 'releases' | 'anime' | 'saved';
@@ -60,8 +71,43 @@ interface UserProfile {
 
 const STORAGE_SAVED_KEY = 'kinoplus_saved_titles_v2';
 const STORAGE_HISTORY_KEY = 'kinoplus_watch_history_v1';
+const STORAGE_ACTIVE_PROFILE_KEY = 'kinoplus_active_profile_v1';
+const STORAGE_FEED_CACHE_PREFIX = 'kinoplus_feed_v1_';
 const MAX_HISTORY_ITEMS = 16;
-const TRENDING_CACHE_TTL_MS = 30 * 60 * 1000;
+const TRENDING_CACHE_TTL_MS = 10 * 60 * 1000;
+const PARTNER_PAGE_SIZE = 25;
+
+interface CachedFeedPayload {
+  items: CatalogTitle[];
+  page: number;
+  totalPages: number;
+  partnerOffset: number;
+  partnerHasMore: boolean;
+  savedAt: number;
+}
+
+function readFeedCache(key: string): CachedFeedPayload | null {
+  try {
+    const raw = localStorage.getItem(`${STORAGE_FEED_CACHE_PREFIX}${key}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as CachedFeedPayload;
+    if (!parsed || !Array.isArray(parsed.items) || parsed.items.length === 0) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function writeFeedCache(key: string, payload: CachedFeedPayload): void {
+  try {
+    localStorage.setItem(
+      `${STORAGE_FEED_CACHE_PREFIX}${key}`,
+      JSON.stringify({...payload, items: payload.items.slice(0, 30)})
+    );
+  } catch {
+    // Ignore storage quota issues
+  }
+}
 
 const ERROR_ROUTE_CODES: ErrorPageCode[] = [
   '401',
@@ -74,7 +120,7 @@ const ERROR_ROUTE_CODES: ErrorPageCode[] = [
 
 function parseHashRoute(): {
   infoPage: InfoPageId | null;
-  watch: {source: TitleSource; id: string} | null;
+  watch: {source: TitleSource; id: string; season?: number; episode?: number} | null;
   admin: boolean;
   unsubscribeToken: string | null;
   errorPage: ErrorPageCode | null;
@@ -149,11 +195,16 @@ function parseHashRoute(): {
 
   const watchMatch = /^watch\/(partner|vibix|metadata)\/([a-zA-Z0-9_.-]{1,80})$/.exec(clean);
   if (watchMatch) {
+    const qp = new URLSearchParams(queryPart);
+    const sRaw = Number.parseInt(qp.get('s') ?? '', 10);
+    const eRaw = Number.parseInt(qp.get('e') ?? '', 10);
     return {
       infoPage: null,
       watch: {
         source: watchMatch[1] as TitleSource,
         id: watchMatch[2],
+        ...(Number.isFinite(sRaw) && sRaw > 0 ? {season: sRaw} : {}),
+        ...(Number.isFinite(eRaw) && eRaw > 0 ? {episode: eRaw} : {}),
       },
       admin: false,
       unsubscribeToken: null,
@@ -231,6 +282,19 @@ export default function App() {
     readJsonStorage<WatchHistoryItem[]>(STORAGE_HISTORY_KEY, [])
   );
   const [user, setUser] = useState<UserProfile | null>(null);
+  const [subProfiles, setSubProfiles] = useState<UserSubProfile[]>([]);
+  const [activeProfileKey, setActiveProfileKey] = useState<ActiveProfileKey>(() => {
+    try {
+      const raw = localStorage.getItem(STORAGE_ACTIVE_PROFILE_KEY);
+      if (raw === 'kids' || raw === 'default') return raw;
+      if (raw && raw.startsWith('sub:') && raw.length > 4) {
+        return raw as ActiveProfileKey;
+      }
+    } catch {
+      // Ignore storage access errors
+    }
+    return 'default';
+  });
 
   const catalogRef = useRef<HTMLElement>(null);
   const genresRef = useRef<HTMLElement>(null);
@@ -239,6 +303,7 @@ export default function App() {
   const watchHistoryRef = useRef<WatchHistoryItem[]>(watchHistory);
   const syncedUserIdRef = useRef<string | null>(null);
   const userRef = useRef<UserProfile | null>(null);
+  const lastOpenedHashRef = useRef<string | null>(null);
 
   savedItemsRef.current = savedItems;
   watchHistoryRef.current = watchHistory;
@@ -260,6 +325,14 @@ export default function App() {
       // Ignore storage quota issues
     }
   }, [watchHistory]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_ACTIVE_PROFILE_KEY, activeProfileKey);
+    } catch {
+      // Ignore storage quota issues
+    }
+  }, [activeProfileKey]);
 
   // Track browser online/offline state for calm error handling
   useEffect(() => {
@@ -283,7 +356,11 @@ export default function App() {
     ) => {
       if (!authUser || !authUser.email) {
         syncedUserIdRef.current = null;
-        if (active) setUser(null);
+        if (active) {
+          setUser(null);
+          setSubProfiles([]);
+          setActiveProfileKey((prev) => (prev.startsWith('sub:') ? 'default' : prev));
+        }
         return;
       }
 
@@ -299,11 +376,19 @@ export default function App() {
       if (syncedUserIdRef.current === authUser.id) return;
       syncedUserIdRef.current = authUser.id;
 
-      const [remoteFavs, remoteHistory] = await Promise.all([
+      const [remoteFavs, remoteHistory, remoteSubProfiles] = await Promise.all([
         loadUserFavorites(authUser.id),
         loadUserWatchHistory(authUser.id),
+        loadUserProfiles(authUser.id),
       ]);
       if (!active) return;
+
+      setSubProfiles(remoteSubProfiles);
+      setActiveProfileKey((prev) => {
+        if (!prev.startsWith('sub:')) return prev;
+        const targetId = prev.slice(4);
+        return remoteSubProfiles.some((p) => p.id === targetId) ? prev : 'default';
+      });
 
       // Merge remote + local favorites and push local-only entries to Supabase
       const localFavs = savedItemsRef.current;
@@ -377,89 +462,104 @@ export default function App() {
 
     const load = async () => {
       setTrendingError(null);
-      setTrendingLoading(true);
-      setPartnerOffset(0);
-      setPartnerHasMore(false);
 
-      if (feedMode === 'releases') {
-        try {
-          const res = await fetchPartnerCatalog(
-            {type: 'all', limit: 60, offset: 0},
-            controller.signal
-          );
-          if (!active) return;
-          setTrendingItems(res.items);
-          setPartnerOffset(res.items.length);
-          setPartnerHasMore(res.hasMore);
-          syncItemsToCatalogCache(res.items);
-        } catch (err) {
-          if (!active || controller.signal.aborted) return;
-          setTrendingError(
-            err instanceof Error
-              ? err.message
-              : 'Не удалось загрузить каталог релизов. Попробуйте позже.'
-          );
-        } finally {
-          if (active) setTrendingLoading(false);
-        }
-        return;
-      }
-
-      if (feedMode === 'anime') {
-        try {
-          const res = await fetchPartnerAnime(
-            {limit: 60, offset: 0},
-            controller.signal
-          );
-          if (!active) return;
-          setTrendingItems(res.items);
-          setPartnerOffset(res.items.length);
-          setPartnerHasMore(res.hasMore);
-          syncItemsToCatalogCache(res.items);
-        } catch (err) {
-          if (!active || controller.signal.aborted) return;
-          setTrendingError(
-            err instanceof Error
-              ? err.message
-              : 'Не удалось загрузить каталог аниме. Попробуйте позже.'
-          );
-        } finally {
-          if (active) setTrendingLoading(false);
-        }
-        return;
-      }
-
-      const apiType = feedMode;
+      // 1. Instant 0ms localStorage feed hydration so switching tabs never blanks out
+      const localFeed = readFeedCache(feedMode);
       let showedCache = false;
       let cacheFresh = false;
-      try {
-        const cached = await fetchCachedTrending(apiType, 20);
-        if (!active) return;
-        if (cached.items.length > 0) {
-          showedCache = true;
-          setTrendingItems(cached.items);
-          setTrendingPage(1);
-          setTrendingTotalPages(2);
-          setTrendingLoading(false);
-          if (cached.updatedAt) {
-            const age = Date.now() - Date.parse(cached.updatedAt);
-            cacheFresh = Number.isFinite(age) && age < TRENDING_CACHE_TTL_MS;
-          }
-        }
-      } catch {
-        // Proceed to live fetch
+      if (localFeed && localFeed.items.length > 0) {
+        showedCache = true;
+        setTrendingItems(localFeed.items);
+        setTrendingPage(localFeed.page);
+        setTrendingTotalPages(localFeed.totalPages);
+        setPartnerOffset(localFeed.partnerOffset);
+        setPartnerHasMore(localFeed.partnerHasMore);
+        setTrendingLoading(false);
+        cacheFresh = Date.now() - localFeed.savedAt < TRENDING_CACHE_TTL_MS;
+      } else {
+        setTrendingLoading(true);
+        setPartnerOffset(0);
+        setPartnerHasMore(false);
       }
 
       if (cacheFresh && trendingReloadToken === 0) {
         return;
       }
 
+      if (feedMode === 'releases' || feedMode === 'anime') {
+        try {
+          const res =
+            feedMode === 'anime'
+              ? await fetchPartnerAnime(
+                  {limit: PARTNER_PAGE_SIZE, offset: 0},
+                  controller.signal
+                )
+              : await fetchPartnerCatalog(
+                  {type: 'all', limit: PARTNER_PAGE_SIZE, offset: 0},
+                  controller.signal
+                );
+          if (!active) return;
+          setTrendingItems(res.items);
+          setPartnerOffset(res.items.length);
+          setPartnerHasMore(res.hasMore);
+          writeFeedCache(feedMode, {
+            items: res.items,
+            page: 1,
+            totalPages: 1,
+            partnerOffset: res.items.length,
+            partnerHasMore: res.hasMore,
+            savedAt: Date.now(),
+          });
+          syncItemsToCatalogCache(res.items);
+        } catch (err) {
+          if (!active || controller.signal.aborted) return;
+          if (!showedCache) {
+            setTrendingError(
+              err instanceof Error
+                ? err.message
+                : feedMode === 'anime'
+                  ? 'Не удалось загрузить каталог аниме. Попробуйте позже.'
+                  : 'Не удалось загрузить каталог релизов. Попробуйте позже.'
+            );
+          }
+        } finally {
+          if (active) setTrendingLoading(false);
+        }
+        return;
+      }
+
+      // 2. Run Supabase cache preview and live trending fetch IN PARALLEL (no waterfall)
+      const apiType = feedMode;
+      let liveResolved = false;
+
+      if (!showedCache) {
+        void fetchCachedTrending(apiType, 20)
+          .then((cached) => {
+            if (!active || liveResolved || cached.items.length === 0) return;
+            showedCache = true;
+            setTrendingItems(cached.items);
+            setTrendingPage(1);
+            setTrendingTotalPages(2);
+            setTrendingLoading(false);
+          })
+          .catch(() => undefined);
+      }
+
       try {
         const res = await fetchTrending(apiType, 1, controller.signal);
         if (!active) return;
+        liveResolved = true;
         setTrendingItems(res.items);
         setTrendingPage(res.page);
         setTrendingTotalPages(res.totalPages);
+        writeFeedCache(feedMode, {
+          items: res.items,
+          page: res.page,
+          totalPages: res.totalPages,
+          partnerOffset: 0,
+          partnerHasMore: false,
+          savedAt: Date.now(),
+        });
         syncItemsToCatalogCache(res.items, {
           isTrending: true,
           trendingCategory: apiType,
@@ -495,10 +595,10 @@ export default function App() {
       try {
         const res =
           feedMode === 'anime'
-            ? await fetchPartnerAnime({limit: 60, offset: partnerOffset})
+            ? await fetchPartnerAnime({limit: PARTNER_PAGE_SIZE, offset: partnerOffset})
             : await fetchPartnerCatalog({
                 type: 'all',
-                limit: 60,
+                limit: PARTNER_PAGE_SIZE,
                 offset: partnerOffset,
               });
         setTrendingItems((prev) => {
@@ -570,26 +670,26 @@ export default function App() {
       setSearchLoading(true);
       setSearchError(null);
       let showedCache = false;
+      let showedAnyLive = false;
 
-      try {
-        const cached = await searchCachedCatalog(activeQueryString, 24);
-        if (!active) return;
-        if (cached.length > 0) {
+      // Start Supabase cache search in parallel — never block live APIs on it
+      void searchCachedCatalog(activeQueryString, 24)
+        .then((cached) => {
+          if (!active || showedAnyLive || cached.length === 0) return;
           showedCache = true;
           setSearchResults(cached);
           setSearchLoading(false);
-        }
-      } catch {
-        // Proceed to live search
-      }
+        })
+        .catch(() => undefined);
 
       try {
         if (mediaFilter === 'anime') {
           const animeRes = await fetchPartnerAnime(
-            {q: activeQueryString, limit: 60, offset: 0},
+            {q: activeQueryString, limit: 40, offset: 0},
             controller.signal
           );
           if (!active) return;
+          showedAnyLive = true;
           setSearchResults(animeRes.items);
           if (animeRes.items.length > 0) {
             syncItemsToCatalogCache(animeRes.items);
@@ -597,20 +697,44 @@ export default function App() {
           return;
         }
 
+        // Progressive parallel search: show first source immediately, then merge second
+        let partnerItems: CatalogTitle[] = [];
+        let vibixItems: CatalogTitle[] = [];
+        const commitMerged = () => {
+          if (!active || controller.signal.aborted) return;
+          const combined = mergePartnerAndVibixResults(partnerItems, vibixItems);
+          if (combined.length > 0) {
+            showedAnyLive = true;
+            setSearchResults(combined);
+            setSearchLoading(false);
+          }
+        };
+
+        const partnerTask = fetchPartnerCatalog(
+          {type: 'all', q: activeQueryString, limit: 40, offset: 0},
+          controller.signal
+        ).then((res) => {
+          partnerItems = res.items;
+          commitMerged();
+          return res;
+        });
+
+        const vibixTask = searchVibixCatalog(
+          activeQueryString,
+          30,
+          controller.signal
+        ).then((items) => {
+          vibixItems = items;
+          commitMerged();
+          return items;
+        });
+
         const [partnerOutcome, vibixOutcome] = await Promise.allSettled([
-          fetchPartnerCatalog(
-            {type: 'all', q: activeQueryString, limit: 60, offset: 0},
-            controller.signal
-          ),
-          searchVibixCatalog(activeQueryString, 30, controller.signal),
+          partnerTask,
+          vibixTask,
         ]);
 
         if (!active || controller.signal.aborted) return;
-
-        const partnerItems =
-          partnerOutcome.status === 'fulfilled' ? partnerOutcome.value.items : [];
-        const vibixItems =
-          vibixOutcome.status === 'fulfilled' ? vibixOutcome.value : [];
 
         let merged = mergePartnerAndVibixResults(partnerItems, vibixItems);
 
@@ -652,7 +776,7 @@ export default function App() {
           }
         } catch {
           if (!active) return;
-          if (!showedCache) {
+          if (!showedCache && !showedAnyLive) {
             setSearchError(
               err instanceof Error
                 ? err.message
@@ -674,8 +798,17 @@ export default function App() {
 
   // Restore direct #/watch/... or #/terms or #/admin or #/unsubscribe or error pages on load / back / forward
   const restoreWatchFromHash = useCallback(
-    async (source: TitleSource, id: string) => {
+    async (
+      source: TitleSource,
+      id: string,
+      resume?: {season?: number; episode?: number}
+    ) => {
       let hasAnyPreview = false;
+      let liveDone = false;
+
+      if (resume?.season || resume?.episode) {
+        setActiveResume({season: resume.season, episode: resume.episode});
+      }
 
       const fromSaved = savedItemsRef.current.find((i) => i.id === id);
       if (fromSaved) {
@@ -687,10 +820,12 @@ export default function App() {
       if (fromHistory) {
         hasAnyPreview = true;
         setActiveErrorPage(null);
-        setActiveResume({
-          season: fromHistory.season,
-          episode: fromHistory.episode,
-        });
+        if (!resume?.season && !resume?.episode) {
+          setActiveResume({
+            season: fromHistory.season,
+            episode: fromHistory.episode,
+          });
+        }
         setActiveTitle({
           id: fromHistory.id,
           source: fromHistory.source,
@@ -713,12 +848,16 @@ export default function App() {
         });
       }
 
-      const cached = await fetchCachedItemById(id).catch(() => null);
-      if (cached) {
-        hasAnyPreview = true;
-        setActiveErrorPage(null);
-        setActiveTitle(cached);
-      }
+      // Fetch cache and live API in parallel (no sequential waterfall)
+      void fetchCachedItemById(id)
+        .then((cached) => {
+          if (cached && !liveDone) {
+            hasAnyPreview = true;
+            setActiveErrorPage(null);
+            setActiveTitle(cached);
+          }
+        })
+        .catch(() => undefined);
 
       try {
         const fetched =
@@ -727,6 +866,7 @@ export default function App() {
             : source === 'vibix'
               ? await fetchVibixItem(id)
               : await fetchMetadataItem(id);
+        liveDone = true;
         if (fetched) {
           setActiveErrorPage(null);
           setActiveTitle(fetched);
@@ -736,6 +876,7 @@ export default function App() {
           setActiveErrorPage('404');
         }
       } catch {
+        liveDone = true;
         if (!hasAnyPreview) {
           setActiveTitle(null);
           setActiveErrorPage(navigator.onLine ? '404' : 'offline');
@@ -747,13 +888,24 @@ export default function App() {
 
   useEffect(() => {
     const syncRoute = () => {
+      if (
+        lastOpenedHashRef.current &&
+        window.location.hash === lastOpenedHashRef.current
+      ) {
+        lastOpenedHashRef.current = null;
+        return;
+      }
+      lastOpenedHashRef.current = null;
       const route = parseHashRoute();
       setActiveInfoPage(route.infoPage);
       setActiveAdminPage(route.admin);
       setUnsubscribeToken(route.unsubscribeToken);
       setActiveErrorPage(route.errorPage);
       if (route.watch) {
-        void restoreWatchFromHash(route.watch.source, route.watch.id);
+        void restoreWatchFromHash(route.watch.source, route.watch.id, {
+          season: route.watch.season,
+          episode: route.watch.episode,
+        });
       } else {
         setActiveTitle(null);
       }
@@ -765,6 +917,7 @@ export default function App() {
   }, [restoreWatchFromHash]);
 
   const clearHash = () => {
+    lastOpenedHashRef.current = null;
     const pathname = window.location.pathname;
     if (window.location.hash || (pathname !== '/' && pathname !== '/index.html')) {
       window.history.pushState(null, '', '/' + window.location.search);
@@ -772,6 +925,7 @@ export default function App() {
   };
 
   const openInfoPage = (id: InfoPageId) => {
+    lastOpenedHashRef.current = null;
     setMenuOpen(false);
     setActiveTitle(null);
     setActiveAdminPage(false);
@@ -793,7 +947,9 @@ export default function App() {
     setActiveErrorPage(null);
     setActiveResume(resume ?? {});
     setActiveTitle(item);
-    window.location.hash = `#/watch/${item.source}/${encodeURIComponent(item.id)}`;
+    const nextHash = `#/watch/${item.source}/${encodeURIComponent(item.id)}`;
+    lastOpenedHashRef.current = nextHash;
+    window.location.hash = nextHash;
     window.scrollTo({top: 0, behavior: 'smooth'});
   };
 
@@ -883,12 +1039,6 @@ export default function App() {
     });
   };
 
-  const scrollToGenres = () => {
-    leaveOverlayPages(() => {
-      genresRef.current?.scrollIntoView({behavior: 'smooth', block: 'start'});
-    });
-  };
-
   const resetToHome = () => {
     setSearchInput('');
     setDebouncedQuery('');
@@ -942,8 +1092,59 @@ export default function App() {
     }
   };
 
+  const activeSubProfile =
+    user && activeProfileKey.startsWith('sub:')
+      ? subProfiles.find((p) => p.id === activeProfileKey.slice(4)) ?? null
+      : null;
+
+  const isKidsMode =
+    activeProfileKey === 'kids' || Boolean(activeSubProfile?.isKids);
+
+  const handleSelectProfile = (key: ActiveProfileKey) => {
+    setActiveProfileKey(key);
+    const chosenSub = key.startsWith('sub:')
+      ? subProfiles.find((p) => p.id === key.slice(4))
+      : null;
+    if (key === 'kids' || chosenSub?.isKids) {
+      setActiveGenre(null);
+    }
+  };
+
+  const handleCreateSubProfile = async (input: {
+    name: string;
+    avatarColor: string;
+    isKids: boolean;
+  }): Promise<string | null> => {
+    if (!user) return 'Сначала войдите в аккаунт';
+    const nextOrder =
+      subProfiles.reduce((max, p) => Math.max(max, p.sortOrder), -1) + 1;
+    const {profile, error} = await createUserProfile(user.id, {
+      ...input,
+      sortOrder: nextOrder,
+    });
+    if (error || !profile) {
+      return error ?? 'Не удалось создать профиль';
+    }
+    setSubProfiles((prev) => [...prev, profile]);
+    setActiveProfileKey(`sub:${profile.id}`);
+    return null;
+  };
+
+  const handleDeleteSubProfile = async (
+    profileId: string
+  ): Promise<string | null> => {
+    if (!user) return 'Сначала войдите в аккаунт';
+    const {ok, error} = await deleteUserProfile(user.id, profileId);
+    if (!ok) {
+      return error ?? 'Не удалось удалить профиль';
+    }
+    setSubProfiles((prev) => prev.filter((p) => p.id !== profileId));
+    setActiveProfileKey((prev) => (prev === `sub:${profileId}` ? 'default' : prev));
+    return null;
+  };
+
   const isSearchMode = activeQueryString.length >= 2 && mediaFilter !== 'saved';
-  const displayedItems = (() => {
+  const rawDisplayedItems = (() => {
     if (mediaFilter === 'saved') return savedItems;
     if (isSearchMode) {
       if (mediaFilter === 'movie') {
@@ -960,6 +1161,11 @@ export default function App() {
     return trendingItems;
   })();
 
+  const displayedItems =
+    isKidsMode && mediaFilter !== 'saved'
+      ? rawDisplayedItems.filter(isKidsSafeTitle)
+      : rawDisplayedItems;
+
   const isLoadingGrid = isSearchMode ? searchLoading : mediaFilter === 'saved' ? false : trendingLoading;
   const gridError = isSearchMode ? searchError : mediaFilter === 'saved' ? null : trendingError;
 
@@ -974,7 +1180,7 @@ export default function App() {
     ? GENRES.find((g) => g.id === activeGenre)?.name
     : null;
 
-  const catalogHeading =
+  const baseCatalogHeading =
     mediaFilter === 'saved'
       ? 'Избранное'
       : debouncedQuery.length >= 2
@@ -990,6 +1196,11 @@ export default function App() {
                 : mediaFilter === 'movie'
                   ? 'Фильмы в тренде'
                   : 'В тренде';
+
+  const catalogHeading =
+    isKidsMode && mediaFilter !== 'saved'
+      ? `${baseCatalogHeading} · Kids 0–12+`
+      : baseCatalogHeading;
 
   const savedIdSet = new Set(savedItems.map((i) => i.id));
 
@@ -1036,12 +1247,35 @@ export default function App() {
                 onClick={() => setMenuOpen(true)}
                 className="flex h-11 cursor-pointer items-center gap-2.5 whitespace-nowrap rounded-2xl bg-[#1F1F1F] px-4 font-display text-[14px] font-semibold text-[#F5F5F5] transition-colors hover:bg-[#2B2B2B] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#FFE01B]"
               >
-                <span className="flex h-6 w-6 items-center justify-center rounded-full bg-[#FFE01B] text-xs font-bold text-[#0F0F0F]">
-                  {user.name.slice(0, 1).toUpperCase()}
-                </span>
+                {isKidsMode ? (
+                  <span className="flex h-6 w-6 items-center justify-center rounded-full bg-gradient-to-tr from-[#1AA84A] via-[#FFE01B] to-[#A04CE5] text-[8px] font-extrabold text-white">
+                    K
+                  </span>
+                ) : (
+                  <span
+                    className={`flex h-6 w-6 items-center justify-center rounded-full text-xs font-bold ${getProfileAvatarClass(
+                      activeSubProfile?.avatarColor ?? '#FFE01B'
+                    )}`}
+                  >
+                    {(activeSubProfile?.name ?? user.name).slice(0, 1).toUpperCase()}
+                  </span>
+                )}
                 <span className="hidden max-w-[120px] truncate sm:inline">
-                  {user.name}
+                  {activeProfileKey === 'kids'
+                    ? 'Kids'
+                    : activeSubProfile?.name ?? user.name}
                 </span>
+              </button>
+            ) : activeProfileKey === 'kids' ? (
+              <button
+                type="button"
+                onClick={() => setMenuOpen(true)}
+                className="flex h-11 cursor-pointer items-center gap-2 whitespace-nowrap rounded-2xl bg-[#1F1F1F] px-4 font-display text-[14px] font-semibold text-[#F5F5F5] transition-colors hover:bg-[#2B2B2B] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#FFE01B]"
+              >
+                <span className="flex h-6 w-6 items-center justify-center rounded-full bg-gradient-to-tr from-[#1AA84A] via-[#FFE01B] to-[#A04CE5] text-[8px] font-extrabold text-white">
+                  K
+                </span>
+                <span className="hidden sm:inline">Kids</span>
               </button>
             ) : (
               <button
@@ -1407,13 +1641,15 @@ export default function App() {
             ) : (
               <>
                 <div className="mt-6 grid grid-cols-2 gap-x-4 gap-y-7 sm:grid-cols-3 sm:gap-x-5 lg:grid-cols-5">
-                  {displayedItems.map((item) => (
+                  {displayedItems.map((item, idx) => (
                     <CatalogPosterCard
                       key={`${item.source}-${item.id}`}
                       item={item}
                       isSaved={savedIdSet.has(item.id)}
+                      priority={idx < 5}
                       onOpen={(t) => openWatchPage(t)}
                       onToggleSave={toggleSaveItem}
+                      onPrefetch={prefetchTitle}
                     />
                   ))}
                 </div>
@@ -1438,8 +1674,6 @@ export default function App() {
 
       <SiteFooter
         onHome={resetToHome}
-        onGenres={scrollToGenres}
-        onCatalog={scrollToCatalog}
         onSaved={() => {
           setMediaFilter('saved');
           setActiveGenre(null);
@@ -1458,7 +1692,7 @@ export default function App() {
           aria-label="Меню навигации"
         >
           <div
-            className="flex h-full w-full max-w-xs flex-col border-l border-white/[0.08] bg-[#161616] p-6"
+            className="flex h-full w-full max-w-xs flex-col overflow-y-auto border-l border-white/[0.08] bg-[#161616] p-6"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between">
@@ -1475,37 +1709,26 @@ export default function App() {
               </button>
             </div>
 
-            {user && (
-              <div className="mt-6 flex items-center gap-3 rounded-2xl bg-[#222222] p-3.5">
-                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[#FFE01B] font-display text-sm font-bold text-[#0F0F0F]">
-                  {user.name.slice(0, 1).toUpperCase()}
-                </div>
-                <div className="min-w-0">
-                  <p className="truncate text-sm font-semibold text-[#F5F5F5]">
-                    {user.name}
-                  </p>
-                  <p className="truncate text-xs text-[#9A9A9A]">{user.email}</p>
-                </div>
-              </div>
-            )}
+            <ProfileDrawerSection
+              user={user}
+              subProfiles={subProfiles}
+              activeProfileKey={activeProfileKey}
+              onSelectProfile={handleSelectProfile}
+              onCreateProfile={handleCreateSubProfile}
+              onDeleteProfile={handleDeleteSubProfile}
+              onOpenAuth={() => {
+                setMenuOpen(false);
+                setAuthOpen(true);
+              }}
+            />
 
-            <nav className="mt-6 flex flex-col gap-1.5">
+            <nav className="mt-6 flex flex-col gap-1">
               <button
                 type="button"
                 onClick={resetToHome}
                 className="cursor-pointer rounded-xl px-3.5 py-2.5 text-left text-[15px] font-medium text-[#E6E6E6] transition-colors hover:bg-[#242424]"
               >
                 Главная
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setMenuOpen(false);
-                  scrollToGenres();
-                }}
-                className="cursor-pointer rounded-xl px-3.5 py-2.5 text-left text-[15px] font-medium text-[#E6E6E6] transition-colors hover:bg-[#242424]"
-              >
-                Жанры
               </button>
               <button
                 type="button"
@@ -1539,34 +1762,6 @@ export default function App() {
                 type="button"
                 onClick={() => {
                   setMenuOpen(false);
-                  setMediaFilter('releases');
-                  setActiveGenre(null);
-                  setSearchInput('');
-                  setDebouncedQuery('');
-                  scrollToCatalog();
-                }}
-                className="cursor-pointer rounded-xl px-3.5 py-2.5 text-left text-[15px] font-medium text-[#E6E6E6] transition-colors hover:bg-[#242424]"
-              >
-                Наши релизы
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setMenuOpen(false);
-                  setMediaFilter('anime');
-                  setActiveGenre(null);
-                  setSearchInput('');
-                  setDebouncedQuery('');
-                  scrollToCatalog();
-                }}
-                className="cursor-pointer rounded-xl px-3.5 py-2.5 text-left text-[15px] font-medium text-[#E6E6E6] transition-colors hover:bg-[#242424]"
-              >
-                Аниме
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setMenuOpen(false);
                   setMediaFilter('saved');
                   setActiveGenre(null);
                   scrollToCatalog();
@@ -1587,6 +1782,8 @@ export default function App() {
                   onClick={() => {
                     syncedUserIdRef.current = null;
                     setUser(null);
+                    setSubProfiles([]);
+                    setActiveProfileKey((prev) => (prev.startsWith('sub:') ? 'default' : prev));
                     setMenuOpen(false);
                     void supabase?.auth.signOut();
                   }}

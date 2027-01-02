@@ -1,6 +1,15 @@
 import {useEffect, useMemo, useRef, useState} from 'react';
-import {ArrowLeft, Bookmark, BookmarkCheck, Film, Loader2} from 'lucide-react';
 import {
+  ArrowLeft,
+  Bookmark,
+  BookmarkCheck,
+  Check,
+  Film,
+  Loader2,
+  Share2,
+} from 'lucide-react';
+import {
+  buildTitleShareUrl,
   fetchMetadataItem,
   fetchPartnerCatalog,
   fetchPartnerTitle,
@@ -8,6 +17,7 @@ import {
   fetchVibixItem,
   fetchVibixMeta,
   hasStreamPlayer,
+  prefetchTitle,
   searchMetadataCatalog,
   searchVibixCatalog,
   type AudioTrack,
@@ -74,6 +84,8 @@ export function TitleWatchPage({
   );
   const userPickedPlayerRef = useRef(false);
   const [posterFailed, setPosterFailed] = useState(false);
+  const [shareCopied, setShareCopied] = useState(false);
+  const shareTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     setItem(initialItem);
@@ -87,7 +99,77 @@ export function TitleWatchPage({
     userPickedPlayerRef.current = false;
     setActivePlayer(getDefaultPlayer(initialItem));
     setPosterFailed(false);
+    setShareCopied(false);
   }, [initialItem.id, initialSeason, initialEpisode]);
+
+  useEffect(() => {
+    const prevTitle = document.title;
+    document.title = `${item.title} — Кино Плюс`;
+    return () => {
+      document.title = prevTitle;
+    };
+  }, [item.title]);
+
+  useEffect(() => {
+    return () => {
+      if (shareTimerRef.current !== null) {
+        window.clearTimeout(shareTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleShare = async () => {
+    const shareUrl = buildTitleShareUrl(
+      item,
+      item.mediaType === 'tv' ? selectedSeason : undefined,
+      item.mediaType === 'tv' ? selectedEpisode : undefined
+    );
+    const shareTitle = item.year ? `${item.title} (${item.year})` : item.title;
+    const shareText = `Смотреть «${shareTitle}» на Кино Плюс`;
+
+    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+      try {
+        await navigator.share({title: shareTitle, text: shareText, url: shareUrl});
+        return;
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          return;
+        }
+      }
+    }
+
+    let copied = false;
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(shareUrl);
+        copied = true;
+      } catch {
+        copied = false;
+      }
+    }
+    if (!copied && typeof document !== 'undefined') {
+      try {
+        const el = document.createElement('textarea');
+        el.value = shareUrl;
+        el.setAttribute('readonly', '');
+        el.style.position = 'fixed';
+        el.style.opacity = '0';
+        document.body.appendChild(el);
+        el.select();
+        copied = document.execCommand('copy');
+        document.body.removeChild(el);
+      } catch {
+        copied = false;
+      }
+    }
+    if (copied) {
+      setShareCopied(true);
+      if (shareTimerRef.current !== null) {
+        window.clearTimeout(shareTimerRef.current);
+      }
+      shareTimerRef.current = window.setTimeout(() => setShareCopied(false), 2400);
+    }
+  };
 
   // Enrich details + Player 1 streams + Vibix metadata cleanly
   useEffect(() => {
@@ -130,6 +212,38 @@ export function TitleWatchPage({
               : base.audioTracks,
         });
 
+        const applyEnriched = (next: CatalogTitle) => {
+          if (!active) return;
+          setItem(next);
+          if (next.seasons.length > 0) {
+            setSeasons(next.seasons);
+            setSelectedSeason((prev) =>
+              next.seasons.some((s) => s.season === prev) ? prev : next.seasons[0].season
+            );
+            const firstSeason =
+              next.seasons.find((s) => s.season === selectedSeason) ?? next.seasons[0];
+            if (
+              firstSeason &&
+              firstSeason.episodes.length > 0 &&
+              !firstSeason.episodes.includes(selectedEpisode)
+            ) {
+              setSelectedEpisode(firstSeason.episodes[0]);
+            }
+          }
+          if (next.voiceovers.length > 0) {
+            setVoiceovers(next.voiceovers);
+          }
+          if (!userPickedPlayerRef.current) {
+            setActivePlayer(
+              hasPlayer2(next)
+                ? 'player2'
+                : hasStreamPlayer(next)
+                  ? 'player1'
+                  : 'player2'
+            );
+          }
+        };
+
         if (initialItem.source === 'partner' && initialItem.id) {
           const fullPartner = await fetchPartnerTitle(
             initialItem.id,
@@ -137,92 +251,75 @@ export function TitleWatchPage({
           ).catch(() => null);
           if (fullPartner && active) {
             enriched = mergePartnerData(enriched, fullPartner);
+            applyEnriched(enriched);
           }
-        } else if (initialItem.source === 'vibix' && initialItem.id) {
-          const full = await fetchVibixItem(initialItem.id, controller.signal).catch(
-            () => null
-          );
-          if (full && active) {
-            enriched = {
-              ...enriched,
-              ...full,
-              altPlayer: full.altPlayer ?? enriched.altPlayer,
-              seasons: full.seasons.length > 0 ? full.seasons : enriched.seasons,
-              voiceovers:
-                full.voiceovers.length > 0 ? full.voiceovers : enriched.voiceovers,
-            };
-          }
-          const lookupKey = enriched.kpId ?? enriched.imdbId ?? initialItem.id;
-          if (lookupKey && active) {
-            const partnerMatch = await fetchPartnerTitle(
-              lookupKey,
-              controller.signal
-            ).catch(() => null);
-            if (partnerMatch && active) {
-              enriched = mergePartnerData(enriched, partnerMatch);
+        } else {
+          // Run item detail fetch + partner stream lookup in parallel when lookupKey is already known
+          const knownLookupKey =
+            initialItem.kpId ??
+            initialItem.imdbId ??
+            (initialItem.source === 'vibix' ? initialItem.id : null);
+
+          const itemPromise =
+            initialItem.source === 'vibix'
+              ? fetchVibixItem(initialItem.id, controller.signal).catch(() => null)
+              : fetchMetadataItem(initialItem.id, controller.signal).catch(() => null);
+
+          const partnerPromise = knownLookupKey
+            ? fetchPartnerTitle(knownLookupKey, controller.signal).catch(() => null)
+            : Promise.resolve(null);
+
+          // Apply whichever resolves first for snappy UI
+          const itemPromiseApplied = itemPromise.then((full) => {
+            if (full && active) {
+              enriched = {
+                ...enriched,
+                ...full,
+                altPlayer: full.altPlayer ?? enriched.altPlayer,
+                kpId: full.kpId ?? enriched.kpId,
+                imdbId: full.imdbId ?? enriched.imdbId,
+                seasons: full.seasons.length > 0 ? full.seasons : enriched.seasons,
+                voiceovers:
+                  full.voiceovers.length > 0 ? full.voiceovers : enriched.voiceovers,
+              };
+              applyEnriched(enriched);
             }
-          }
-        } else if (initialItem.source === 'metadata' && initialItem.id) {
-          const full = await fetchMetadataItem(
-            initialItem.id,
-            controller.signal
-          ).catch(() => null);
-          if (full && active) {
-            enriched = {
-              ...enriched,
-              ...full,
-              altPlayer: full.altPlayer ?? enriched.altPlayer,
-              kpId: full.kpId ?? enriched.kpId,
-              imdbId: full.imdbId ?? enriched.imdbId,
-            };
-          }
-          const lookupKey = enriched.kpId ?? enriched.imdbId;
-          if (lookupKey && active) {
-            const partnerMatch = await fetchPartnerTitle(
-              lookupKey,
-              controller.signal
-            ).catch(() => null);
+            return full;
+          });
+
+          const partnerPromiseApplied = partnerPromise.then((partnerMatch) => {
             if (partnerMatch && active) {
               enriched = mergePartnerData(enriched, partnerMatch);
+              applyEnriched(enriched);
+            }
+            return partnerMatch;
+          });
+
+          const [, partnerFromParallel] = await Promise.all([
+            itemPromiseApplied,
+            partnerPromiseApplied,
+          ]);
+
+          // Only do a follow-up partner lookup if initialItem had no kpId/imdbId and itemPromise discovered one
+          if (!knownLookupKey && !partnerFromParallel && active) {
+            const discoveredKey = enriched.kpId ?? enriched.imdbId;
+            if (discoveredKey) {
+              const partnerMatch = await fetchPartnerTitle(
+                discoveredKey,
+                controller.signal
+              ).catch(() => null);
+              if (partnerMatch && active) {
+                enriched = mergePartnerData(enriched, partnerMatch);
+                applyEnriched(enriched);
+              }
             }
           }
         }
 
         if (!active) return;
-        setItem(enriched);
 
         let nextSeasons = enriched.seasons;
         let nextVoiceovers = enriched.voiceovers;
-
-        if (nextSeasons.length > 0) {
-          setSeasons(nextSeasons);
-          setSelectedSeason((prev) =>
-            nextSeasons.some((s) => s.season === prev) ? prev : nextSeasons[0].season
-          );
-          const firstSeason =
-            nextSeasons.find((s) => s.season === selectedSeason) ?? nextSeasons[0];
-          if (
-            firstSeason &&
-            firstSeason.episodes.length > 0 &&
-            !firstSeason.episodes.includes(selectedEpisode)
-          ) {
-            setSelectedEpisode(firstSeason.episodes[0]);
-          }
-        }
-
-        if (nextVoiceovers.length > 0) {
-          setVoiceovers(nextVoiceovers);
-        }
-
-        if (!userPickedPlayerRef.current) {
-          setActivePlayer(
-            hasPlayer2(enriched)
-              ? 'player2'
-              : hasStreamPlayer(enriched)
-                ? 'player1'
-                : 'player2'
-          );
-        }
 
         // Fetch fallback Vibix seasons/voiceovers only when partner seasons aren't present
         if ((enriched.kpId || enriched.imdbId) && !hasStreamPlayer(enriched)) {
@@ -292,13 +389,18 @@ export function TitleWatchPage({
     const loadSimilar = async () => {
       setSimilarLoading(true);
       try {
+        let gotLive = false;
         if (primaryGenre.length >= 2) {
-          const cached = await searchCachedCatalog(primaryGenre, 16).catch(() => []);
-          const cachedFiltered = filterUnique(cached);
-          if (active && cachedFiltered.length > 0) {
-            setSimilarItems(cachedFiltered);
-            setSimilarLoading(false);
-          }
+          // Run cache preview + partner + vibix search in parallel (no sequential waterfall)
+          void searchCachedCatalog(primaryGenre, 16)
+            .then((cached) => {
+              const cachedFiltered = filterUnique(cached);
+              if (active && !gotLive && cachedFiltered.length > 0) {
+                setSimilarItems(cachedFiltered);
+                setSimilarLoading(false);
+              }
+            })
+            .catch(() => undefined);
 
           const [partnerRes, vibixRes] = await Promise.all([
             fetchPartnerCatalog(
@@ -324,27 +426,20 @@ export function TitleWatchPage({
           }
           const merged = filterUnique(live);
           if (active && merged.length >= 4) {
+            gotLive = true;
             setSimilarItems(merged);
             syncItemsToCatalogCache(merged);
             return;
           }
         }
 
-        const cachedTrend = await fetchCachedTrending(item.mediaType, 16).catch(
-          () => ({items: [] as CatalogTitle[]})
-        );
-        const trendFiltered = filterUnique(cachedTrend.items);
-        if (active && trendFiltered.length > 0) {
-          setSimilarItems(trendFiltered);
-          setSimilarLoading(false);
-          return;
-        }
-
-        const liveTrend = await fetchTrending(item.mediaType, 1, controller.signal).catch(
-          () => ({items: [] as CatalogTitle[]})
-        );
+        const [cachedTrend, liveTrend] = await Promise.all([
+          fetchCachedTrending(item.mediaType, 16).catch(() => ({items: [] as CatalogTitle[]})),
+          fetchTrending(item.mediaType, 1, controller.signal).catch(() => ({items: [] as CatalogTitle[]})),
+        ]);
+        const best = filterUnique(liveTrend.items.length > 0 ? liveTrend.items : cachedTrend.items);
         if (active) {
-          setSimilarItems(filterUnique(liveTrend.items));
+          setSimilarItems(best);
         }
       } finally {
         if (active) setSimilarLoading(false);
@@ -438,27 +533,52 @@ export function TitleWatchPage({
           Назад к каталогу
         </button>
 
-        <button
-          type="button"
-          onClick={() => onToggleSave(item)}
-          className={`inline-flex cursor-pointer items-center gap-2 whitespace-nowrap rounded-xl px-4 py-2 text-sm font-semibold transition-colors ${
-            isSaved
-              ? 'bg-[#FFE01B] text-[#0F0F0F] hover:bg-[#FFEB47]'
-              : 'bg-[#1F1F1F] text-[#F5F5F5] hover:bg-[#2B2B2B]'
-          }`}
-        >
-          {isSaved ? (
-            <>
-              <BookmarkCheck className="h-4 w-4" />
-              В избранном
-            </>
-          ) : (
-            <>
-              <Bookmark className="h-4 w-4" />
-              В избранное
-            </>
-          )}
-        </button>
+        <div className="flex flex-wrap items-center gap-2.5">
+          <button
+            type="button"
+            onClick={() => void handleShare()}
+            className={`inline-flex cursor-pointer items-center gap-2 whitespace-nowrap rounded-xl px-4 py-2 text-sm font-semibold transition-colors ${
+              shareCopied
+                ? 'bg-[#26341F] text-[#9BE870]'
+                : 'bg-[#1F1F1F] text-[#F5F5F5] hover:bg-[#2B2B2B]'
+            }`}
+            aria-label="Поделиться ссылкой на тайтл"
+          >
+            {shareCopied ? (
+              <>
+                <Check className="h-4 w-4" />
+                Ссылка скопирована
+              </>
+            ) : (
+              <>
+                <Share2 className="h-4 w-4" />
+                Поделиться
+              </>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onToggleSave(item)}
+            className={`inline-flex cursor-pointer items-center gap-2 whitespace-nowrap rounded-xl px-4 py-2 text-sm font-semibold transition-colors ${
+              isSaved
+                ? 'bg-[#FFE01B] text-[#0F0F0F] hover:bg-[#FFEB47]'
+                : 'bg-[#1F1F1F] text-[#F5F5F5] hover:bg-[#2B2B2B]'
+            }`}
+          >
+            {isSaved ? (
+              <>
+                <BookmarkCheck className="h-4 w-4" />
+                В избранном
+              </>
+            ) : (
+              <>
+                <Bookmark className="h-4 w-4" />
+                В избранное
+              </>
+            )}
+          </button>
+        </div>
       </div>
 
       {/* Main title header above player */}
@@ -808,6 +928,7 @@ export function TitleWatchPage({
                   isSaved={savedIdSet.has(similar.id)}
                   onOpen={onOpenTitle}
                   onToggleSave={onToggleSave}
+                  onPrefetch={prefetchTitle}
                 />
               ))}
             </div>

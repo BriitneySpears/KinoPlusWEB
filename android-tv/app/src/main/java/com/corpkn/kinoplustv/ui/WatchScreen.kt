@@ -36,13 +36,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import com.corpkn.kinoplustv.data.AudioTrack
 import com.corpkn.kinoplustv.data.CatalogTitle
 import com.corpkn.kinoplustv.data.KinoApi
 import com.corpkn.kinoplustv.data.SeasonEntry
@@ -58,7 +58,7 @@ fun WatchScreen(
     initialEpisode: Int?,
     onBack: () -> Unit,
     onToggleSave: (CatalogTitle) -> Unit,
-    onPlay: (item: CatalogTitle, season: Int?, episode: Int?) -> Unit,
+    onPlay: (item: CatalogTitle, season: Int?, episode: Int?, trackLabel: String?) -> Unit,
     onOpenTitle: (CatalogTitle) -> Unit,
     onRecordHistory: (item: CatalogTitle, season: Int?, episode: Int?) -> Unit,
 ) {
@@ -73,50 +73,55 @@ fun WatchScreen(
             initialEpisode ?: initialItem.seasons.firstOrNull()?.episodes?.firstOrNull() ?: 1
         )
     }
+    var selectedTrackLabel by remember(initialItem.id) { mutableStateOf<String?>(null) }
     var detailsLoading by remember(initialItem.id) { mutableStateOf(false) }
     var similarItems by remember(initialItem.id) { mutableStateOf<List<CatalogTitle>>(emptyList()) }
     var similarLoading by remember(initialItem.id) { mutableStateOf(false) }
 
-    // Enrich details, seasons, voiceovers, and Vibix player data
+    // Enrich details and direct stream data from Partner API + Metadata API (no third-party players)
     LaunchedEffect(initialItem.id) {
         detailsLoading = true
         try {
             var enriched = initialItem
 
-            val full = runCatching {
-                if (initialItem.source == "vibix") KinoApi.fetchVibixItem(initialItem.id)
-                else KinoApi.fetchMetadataItem(initialItem.id)
-            }.getOrNull()
+            fun mergeDetails(base: CatalogTitle, extra: CatalogTitle): CatalogTitle = base.copy(
+                source = if (base.source == "partner" || extra.source == "partner") "partner" else base.source,
+                isAnime = extra.isAnime || base.isAnime,
+                title = extra.title.ifBlank { base.title },
+                originalTitle = extra.originalTitle ?: base.originalTitle,
+                year = extra.year ?: base.year,
+                rating = extra.rating ?: base.rating,
+                runtime = extra.runtime ?: base.runtime,
+                countries = extra.countries.ifEmpty { base.countries },
+                genres = extra.genres.ifEmpty { base.genres },
+                cast = extra.cast.ifEmpty { base.cast },
+                director = extra.director ?: base.director,
+                ageRating = extra.ageRating ?: base.ageRating,
+                description = extra.description.ifBlank { base.description },
+                posterUrl = extra.posterUrl ?: base.posterUrl,
+                backdropUrl = extra.backdropUrl ?: base.backdropUrl,
+                kpId = extra.kpId ?: base.kpId,
+                imdbId = extra.imdbId ?: base.imdbId,
+                seasons = extra.seasons.ifEmpty { base.seasons },
+                voiceovers = extra.voiceovers.ifEmpty { base.voiceovers },
+                streamUrl = extra.streamUrl ?: base.streamUrl,
+                audioTracks = extra.audioTracks.ifEmpty { base.audioTracks },
+            )
 
-            if (full != null) {
-                enriched = enriched.copy(
-                    title = full.title.ifBlank { enriched.title },
-                    originalTitle = full.originalTitle ?: enriched.originalTitle,
-                    year = full.year ?: enriched.year,
-                    rating = full.rating ?: enriched.rating,
-                    runtime = full.runtime ?: enriched.runtime,
-                    countries = full.countries.ifEmpty { enriched.countries },
-                    genres = full.genres.ifEmpty { enriched.genres },
-                    cast = full.cast.ifEmpty { enriched.cast },
-                    director = full.director ?: enriched.director,
-                    ageRating = full.ageRating ?: enriched.ageRating,
-                    description = full.description.ifBlank { enriched.description },
-                    posterUrl = full.posterUrl ?: enriched.posterUrl,
-                    backdropUrl = full.backdropUrl ?: enriched.backdropUrl,
-                    kpId = full.kpId ?: enriched.kpId,
-                    imdbId = full.imdbId ?: enriched.imdbId,
-                    altPlayer = full.altPlayer ?: enriched.altPlayer,
-                    seasons = full.seasons.ifEmpty { enriched.seasons },
-                    voiceovers = full.voiceovers.ifEmpty { enriched.voiceovers },
-                )
-            }
-
-            if (enriched.altPlayer == null && (!enriched.kpId.isNullOrBlank() || !enriched.imdbId.isNullOrBlank())) {
-                val resolved = runCatching {
-                    KinoApi.resolveVibixPlayer(enriched.kpId, enriched.imdbId)
-                }.getOrNull()
-                if (resolved != null) {
-                    enriched = enriched.copy(altPlayer = resolved)
+            if (initialItem.source == "partner") {
+                val fullPartner = runCatching { KinoApi.fetchPartnerTitle(initialItem.id) }.getOrNull()
+                if (fullPartner != null) {
+                    enriched = mergeDetails(enriched, fullPartner)
+                }
+            } else {
+                val fullMeta = runCatching { KinoApi.fetchMetadataItem(initialItem.id) }.getOrNull()
+                if (fullMeta != null) {
+                    enriched = mergeDetails(enriched, fullMeta)
+                }
+                val lookupKey = enriched.kpId ?: enriched.imdbId ?: initialItem.id
+                val partnerMatch = runCatching { KinoApi.fetchPartnerTitle(lookupKey) }.getOrNull()
+                if (partnerMatch != null) {
+                    enriched = mergeDetails(enriched, partnerMatch)
                 }
             }
 
@@ -126,28 +131,15 @@ fun WatchScreen(
                 if (seasons.none { it.season == selectedSeason }) {
                     selectedSeason = seasons.first().season
                     selectedEpisode = seasons.first().episodes.firstOrNull() ?: 1
+                } else {
+                    val curSeason = seasons.first { it.season == selectedSeason }
+                    if (curSeason.episodes.isNotEmpty() && selectedEpisode !in curSeason.episodes) {
+                        selectedEpisode = curSeason.episodes.first()
+                    }
                 }
             }
             if (enriched.voiceovers.isNotEmpty()) {
                 voiceovers = enriched.voiceovers
-            }
-
-            if (!enriched.kpId.isNullOrBlank() || !enriched.imdbId.isNullOrBlank()) {
-                val meta = runCatching {
-                    KinoApi.fetchVibixMeta(enriched.kpId, enriched.imdbId, enriched.mediaType)
-                }.getOrNull()
-                if (meta != null && meta.found) {
-                    if (meta.seasons.isNotEmpty()) {
-                        seasons = meta.seasons
-                        if (meta.seasons.none { it.season == selectedSeason }) {
-                            selectedSeason = meta.seasons.first().season
-                            selectedEpisode = meta.seasons.first().episodes.firstOrNull() ?: 1
-                        }
-                    }
-                    if (meta.voiceovers.isNotEmpty()) {
-                        voiceovers = meta.voiceovers
-                    }
-                }
             }
         } finally {
             detailsLoading = false
@@ -163,9 +155,9 @@ fun WatchScreen(
         )
     }
 
-    // Load similar titles by primary genre with trending fallback
+    // Load similar titles using partner catalog + trending fallback
     val primaryGenre = item.genres.firstOrNull().orEmpty()
-    LaunchedEffect(item.id, item.mediaType, primaryGenre) {
+    LaunchedEffect(item.id, item.mediaType, item.isAnime, primaryGenre) {
         similarLoading = true
         try {
             fun uniqueFilter(list: List<CatalogTitle>): List<CatalogTitle> {
@@ -182,12 +174,18 @@ fun WatchScreen(
 
             var found: List<CatalogTitle> = emptyList()
             if (primaryGenre.length >= 2) {
-                val vibix = runCatching { KinoApi.searchVibix(primaryGenre, 18) }.getOrDefault(emptyList())
-                val merged = if (vibix.size < 5) {
+                val partnerRes = runCatching {
+                    KinoApi.fetchPartnerCatalog(
+                        type = if (item.isAnime) "anime" else "all",
+                        query = primaryGenre,
+                        limit = 16,
+                    ).items
+                }.getOrDefault(emptyList())
+                val merged = if (partnerRes.size < 5) {
                     val meta = runCatching { KinoApi.searchMetadata(primaryGenre, item.mediaType, 1) }
                         .getOrDefault(emptyList())
-                    vibix + meta
-                } else vibix
+                    KinoApi.mergePartnerAndMetadata(partnerRes, meta)
+                } else partnerRes
                 found = uniqueFilter(merged)
             }
 
@@ -211,6 +209,20 @@ fun WatchScreen(
 
     val activeSeasonEntry: SeasonEntry? = seasons.firstOrNull { it.season == selectedSeason }
         ?: seasons.firstOrNull()
+    val activeEpisodeStream = activeSeasonEntry?.episodeItems
+        ?.firstOrNull { it.episode == selectedEpisode }
+        ?: activeSeasonEntry?.episodeItems?.firstOrNull()
+    val availableTracks: List<AudioTrack> = when {
+        activeEpisodeStream != null && activeEpisodeStream.audioTracks.isNotEmpty() ->
+            activeEpisodeStream.audioTracks
+        item.audioTracks.isNotEmpty() -> item.audioTracks
+        else -> emptyList()
+    }
+    val activeTrackLabel = availableTracks.firstOrNull { it.label == selectedTrackLabel }?.label
+        ?: availableTracks.firstOrNull()?.label
+    val showSeasonsPicker = seasons.isNotEmpty() &&
+        (item.isTv || seasons.size > 1 || (seasons.firstOrNull()?.episodes?.size ?: 0) > 1)
+    val hasPlayableStream = item.hasStreamPlayer
 
     Box(
         modifier = Modifier
@@ -325,7 +337,7 @@ fun WatchScreen(
                             )
                         }
 
-                        // Metadata line (no pills — clean dot-separated typography matching site)
+                        // Metadata line
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -338,9 +350,14 @@ fun WatchScreen(
                                     fontWeight = FontWeight.Bold
                                 )
                             }
+                            val typeLabel = when {
+                                item.isAnime -> "Аниме"
+                                item.isTv -> "Сериал"
+                                else -> "Фильм"
+                            }
                             val metaText = listOfNotNull(
                                 item.year?.toString(),
-                                if (item.isTv) "Сериал" else "Фильм",
+                                typeLabel,
                                 item.runtime,
                                 item.ageRating,
                             ).joinToString(" · ")
@@ -386,22 +403,30 @@ fun WatchScreen(
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                             modifier = Modifier.padding(top = 6.dp)
                         ) {
-                            val playLabel = if (item.isTv) {
-                                "▶  Смотреть · ${selectedSeason}с ${selectedEpisode}э"
-                            } else {
-                                "▶  Смотреть"
-                            }
-                            TvButton(
-                                label = playLabel,
-                                accent = true,
-                                onClick = {
-                                    onPlay(
-                                        item,
-                                        if (item.isTv) selectedSeason else null,
-                                        if (item.isTv) selectedEpisode else null,
-                                    )
+                            if (hasPlayableStream) {
+                                val playLabel = if (showSeasonsPicker) {
+                                    "▶  Смотреть · ${selectedSeason}с ${selectedEpisode}э"
+                                } else {
+                                    "▶  Смотреть"
                                 }
-                            )
+                                TvButton(
+                                    label = playLabel,
+                                    accent = true,
+                                    onClick = {
+                                        onPlay(
+                                            item,
+                                            if (showSeasonsPicker) selectedSeason else null,
+                                            if (showSeasonsPicker) selectedEpisode else null,
+                                            activeTrackLabel,
+                                        )
+                                    }
+                                )
+                            } else if (detailsLoading) {
+                                TvButton(
+                                    label = "Проверяем поток...",
+                                    onClick = {}
+                                )
+                            }
                             TvButton(
                                 label = if (isSaved) "✓ В избранном" else "+ В избранное",
                                 selected = false,
@@ -409,7 +434,13 @@ fun WatchScreen(
                             )
                         }
 
-                        if (voiceovers.isNotEmpty()) {
+                        if (!hasPlayableStream && !detailsLoading) {
+                            Text(
+                                text = "Прямой видеопоток для этого тайтла пока недоступен в ТВ-приложении.",
+                                color = KinoColors.TextSecondary,
+                                fontSize = 13.sp
+                            )
+                        } else if (availableTracks.isEmpty() && voiceovers.isNotEmpty()) {
                             Text(
                                 text = "Озвучки: ${voiceovers.take(6).joinToString(", ")}",
                                 color = KinoColors.TextSecondary,
@@ -422,8 +453,39 @@ fun WatchScreen(
                 }
             }
 
-            // Seasons & Episodes picker (for series)
-            if (item.isTv && seasons.isNotEmpty()) {
+            // Audio tracks selector
+            if (availableTracks.size > 1) {
+                item {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(22.dp))
+                            .background(KinoColors.Surface)
+                            .border(1.dp, KinoColors.Border, RoundedCornerShape(22.dp))
+                            .padding(20.dp)
+                    ) {
+                        Text(
+                            text = "Озвучка",
+                            color = KinoColors.TextPrimary,
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            items(availableTracks, key = { "${it.label}-${it.url}" }) { track ->
+                                TvButton(
+                                    label = track.label,
+                                    selected = track.label == activeTrackLabel,
+                                    onClick = { selectedTrackLabel = track.label }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Seasons & Episodes picker (for series & multi-episode anime)
+            if (showSeasonsPicker) {
                 item {
                     Column(
                         verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -462,7 +524,9 @@ fun WatchScreen(
                                         selected = selectedEpisode == ep,
                                         onClick = {
                                             selectedEpisode = ep
-                                            onPlay(item, selectedSeason, ep)
+                                            if (hasPlayableStream) {
+                                                onPlay(item, selectedSeason, ep, activeTrackLabel)
+                                            }
                                         }
                                     )
                                 }
@@ -476,7 +540,6 @@ fun WatchScreen(
             val hasDetails = item.countries.isNotEmpty() ||
                 item.genres.isNotEmpty() ||
                 !item.director.isNullOrBlank() ||
-                !item.altPlayer?.quality.isNullOrBlank() ||
                 item.cast.isNotEmpty()
             if (hasDetails) {
                 item {
@@ -490,7 +553,7 @@ fun WatchScreen(
                             .padding(22.dp)
                     ) {
                         Text(
-                            text = "О фильме",
+                            text = "О тайтле",
                             color = KinoColors.TextPrimary,
                             fontSize = 18.sp,
                             fontWeight = FontWeight.Bold
@@ -503,9 +566,6 @@ fun WatchScreen(
                         }
                         item.director?.takeIf { it.isNotBlank() }?.let {
                             DetailRow("Режиссёр", it)
-                        }
-                        item.altPlayer?.quality?.takeIf { it.isNotBlank() }?.let {
-                            DetailRow("Качество", it)
                         }
                         if (item.cast.isNotEmpty()) {
                             DetailRow("В ролях", item.cast.joinToString(", "))

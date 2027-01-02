@@ -241,3 +241,113 @@ export async function clearUserWatchHistory(userId: string): Promise<void> {
   if (!supabase) return;
   await supabase.from('watch_history').delete().eq('user_id', userId);
 }
+
+// --- Multi-Profile ("Кто смотрит?") CRUD ---
+
+export interface UserSubProfile {
+  id: string;
+  userId: string;
+  name: string;
+  avatarColor: string;
+  isKids: boolean;
+  sortOrder: number;
+}
+
+export const PROFILE_AVATAR_COLORS = [
+  '#FFE01B',
+  '#19A7D6',
+  '#4BC47C',
+  '#F06A2E',
+  '#D457C7',
+  '#8B7AE8',
+] as const;
+
+const HEX_COLOR_RE = /^#[0-9A-Fa-f]{6}$/;
+
+function sanitizeProfileColor(raw: unknown): string {
+  const s = typeof raw === 'string' ? raw.trim() : '';
+  return HEX_COLOR_RE.test(s) ? s : PROFILE_AVATAR_COLORS[0];
+}
+
+export async function loadUserProfiles(userId: string): Promise<UserSubProfile[]> {
+  if (!supabase || !userId) return [];
+  const {data, error} = await supabase
+    .from('user_profiles')
+    .select('id, user_id, name, avatar_color, is_kids, sort_order')
+    .eq('user_id', userId)
+    .order('sort_order', {ascending: true})
+    .order('created_at', {ascending: true})
+    .limit(6);
+  if (error || !data) return [];
+  return data
+    .map((row) => ({
+      id: String(row.id),
+      userId: String(row.user_id),
+      name: String(row.name ?? '').trim().slice(0, 24),
+      avatarColor: sanitizeProfileColor(row.avatar_color),
+      isKids: Boolean(row.is_kids),
+      sortOrder: typeof row.sort_order === 'number' ? row.sort_order : 0,
+    }))
+    .filter((p) => p.id && p.name.length > 0);
+}
+
+export async function createUserProfile(
+  userId: string,
+  input: {name: string; avatarColor: string; isKids: boolean; sortOrder: number}
+): Promise<{profile: UserSubProfile | null; error: string | null}> {
+  if (!supabase) return {profile: null, error: 'База данных не подключена'};
+  const cleanName = input.name.trim().slice(0, 24);
+  if (!cleanName) return {profile: null, error: 'Введите имя профиля'};
+  const color = sanitizeProfileColor(input.avatarColor);
+
+  const {data, error} = await supabase
+    .from('user_profiles')
+    .insert({
+      user_id: userId,
+      name: cleanName,
+      avatar_color: color,
+      is_kids: Boolean(input.isKids),
+      sort_order: Math.max(0, Math.floor(input.sortOrder)),
+      updated_at: new Date().toISOString(),
+    })
+    .select('id, user_id, name, avatar_color, is_kids, sort_order')
+    .single();
+
+  if (error || !data) {
+    return {
+      profile: null,
+      error: error?.message?.includes('Максимум 6')
+        ? 'Можно создать не более 6 профилей'
+        : 'Не удалось сохранить профиль. Проверьте SQL-таблицу user_profiles.',
+    };
+  }
+
+  return {
+    profile: {
+      id: String(data.id),
+      userId: String(data.user_id),
+      name: String(data.name),
+      avatarColor: sanitizeProfileColor(data.avatar_color),
+      isKids: Boolean(data.is_kids),
+      sortOrder: typeof data.sort_order === 'number' ? data.sort_order : 0,
+    },
+    error: null,
+  };
+}
+
+export async function deleteUserProfile(
+  userId: string,
+  profileId: string
+): Promise<{ok: boolean; error: string | null}> {
+  if (!supabase) return {ok: false, error: 'База данных не подключена'};
+  const {error} = await supabase
+    .from('user_profiles')
+    .delete()
+    .eq('id', profileId)
+    .eq('user_id', userId);
+  if (error) {
+    return {ok: false, error: 'Не удалось удалить профиль'};
+  }
+  return {ok: true, error: null};
+}
+

@@ -236,4 +236,67 @@ grant all on public.admin_audit_logs to service_role;
 grant usage, select on sequence public.admin_audit_logs_id_seq to service_role;
 grant all on public.catalog_cache to service_role;
 
+-- 8. Пользовательские профили («Кто смотрит?» на ТВ и в боковом меню на сайте)
+create table if not exists public.user_profiles (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references auth.users (id) on delete cascade,
+  name text not null check (char_length(trim(name)) between 1 and 24),
+  avatar_color text not null default '#FFE01B' check (avatar_color ~ '^#[0-9A-Fa-f]{6}$'),
+  is_kids boolean not null default false,
+  sort_order integer not null default 0,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
 
+create index if not exists idx_user_profiles_user_order
+  on public.user_profiles (user_id, sort_order asc, created_at asc);
+
+alter table public.user_profiles enable row level security;
+
+drop policy if exists "Users read own sub-profiles" on public.user_profiles;
+create policy "Users read own sub-profiles"
+  on public.user_profiles for select
+  using (auth.uid() = user_id);
+
+drop policy if exists "Users insert own sub-profiles" on public.user_profiles;
+create policy "Users insert own sub-profiles"
+  on public.user_profiles for insert
+  with check (auth.uid() = user_id);
+
+drop policy if exists "Users update own sub-profiles" on public.user_profiles;
+create policy "Users update own sub-profiles"
+  on public.user_profiles for update
+  using (auth.uid() = user_id)
+  with check (auth.uid() = user_id);
+
+drop policy if exists "Users delete own sub-profiles" on public.user_profiles;
+create policy "Users delete own sub-profiles"
+  on public.user_profiles for delete
+  using (auth.uid() = user_id);
+
+revoke all on public.user_profiles from public, anon;
+revoke insert, update, delete on public.user_profiles from authenticated;
+grant select, delete on public.user_profiles to authenticated;
+grant insert (user_id, name, avatar_color, is_kids, sort_order, updated_at) on public.user_profiles to authenticated;
+grant update (name, avatar_color, is_kids, sort_order, updated_at) on public.user_profiles to authenticated;
+grant all on public.user_profiles to service_role;
+
+-- Ограничение: не более 6 профилей на один аккаунт
+create or replace function public.enforce_max_user_profiles()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  if (select count(*) from public.user_profiles where user_id = new.user_id) >= 6 then
+    raise exception 'Максимум 6 профилей на один аккаунт';
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_enforce_max_user_profiles on public.user_profiles;
+create trigger trg_enforce_max_user_profiles
+  before insert on public.user_profiles
+  for each row execute procedure public.enforce_max_user_profiles();

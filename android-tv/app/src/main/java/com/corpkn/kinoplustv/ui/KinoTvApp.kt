@@ -15,12 +15,19 @@ import com.corpkn.kinoplustv.data.KinoApi
 import com.corpkn.kinoplustv.data.LocalStore
 import com.corpkn.kinoplustv.data.SupabaseApi
 import com.corpkn.kinoplustv.data.TV_GENRES
+import com.corpkn.kinoplustv.data.TvProfileMode
 import com.corpkn.kinoplustv.data.UserSession
+import com.corpkn.kinoplustv.data.UserSubProfile
 import com.corpkn.kinoplustv.data.WatchHistoryItem
+import com.corpkn.kinoplustv.data.isKidsSafe
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 private sealed interface TvRoute {
+    data object Intro : TvRoute
+    data object ProfilePicker : TvRoute
     data object Home : TvRoute
     data class Watch(
         val item: CatalogTitle,
@@ -32,6 +39,7 @@ private sealed interface TvRoute {
         val item: CatalogTitle,
         val season: Int? = null,
         val episode: Int? = null,
+        val trackLabel: String? = null,
         val returnTo: Watch,
     ) : TvRoute
 
@@ -44,18 +52,31 @@ fun KinoTvApp() {
     val store = remember(context) { LocalStore(context) }
     val scope = rememberCoroutineScope()
 
-    var route by remember { mutableStateOf<TvRoute>(TvRoute.Home) }
+    var route by remember { mutableStateOf<TvRoute>(TvRoute.Intro) }
     var session by remember { mutableStateOf<UserSession?>(store.loadSession()) }
+    var profileMode by remember {
+        mutableStateOf(
+            store.loadLastProfile().let { saved ->
+                if (saved == TvProfileMode.ACCOUNT && store.loadSession() == null) {
+                    TvProfileMode.GUEST
+                } else saved
+            }
+        )
+    }
     var savedItems by remember { mutableStateOf<List<CatalogTitle>>(store.loadFavorites()) }
     var watchHistory by remember { mutableStateOf<List<WatchHistoryItem>>(store.loadHistory()) }
+    var subProfiles by remember { mutableStateOf<List<UserSubProfile>>(store.loadSubProfiles()) }
+    var activeSubProfileId by remember { mutableStateOf<String?>(store.loadActiveSubProfileId()) }
 
     // Catalog & filters
-    var trendingItems by remember { mutableStateOf<List<CatalogTitle>>(emptyList()) }
+    var catalogItems by remember { mutableStateOf<List<CatalogTitle>>(emptyList()) }
     var trendingPage by remember { mutableIntStateOf(1) }
     var trendingTotalPages by remember { mutableIntStateOf(1) }
+    var partnerOffset by remember { mutableIntStateOf(0) }
+    var partnerHasMore by remember { mutableStateOf(false) }
     var searchResults by remember { mutableStateOf<List<CatalogTitle>>(emptyList()) }
     var searchQuery by remember { mutableStateOf("") }
-    var mediaFilter by remember { mutableStateOf("all") } // all | movie | tv | saved
+    var mediaFilter by remember { mutableStateOf("all") } // all | movie | tv | partner | anime | saved
     var activeGenreId by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(true) }
     var loadingMore by remember { mutableStateOf(false) }
@@ -93,35 +114,60 @@ fun KinoTvApp() {
         val mergedHist = mergeHistory(watchHistory, remoteHist)
         watchHistory = mergedHist
         store.saveHistory(mergedHist)
+
+        val remoteSubProfiles = SupabaseApi.loadUserProfiles(activeSession)
+        subProfiles = remoteSubProfiles
+        store.saveSubProfiles(remoteSubProfiles)
+        if (activeSubProfileId != null && remoteSubProfiles.none { it.id == activeSubProfileId }) {
+            activeSubProfileId = null
+            store.saveActiveSubProfileId(null)
+        }
     }
 
-    suspend fun loadTrending(category: String, page: Int, append: Boolean) {
+    suspend fun loadCatalog(category: String, page: Int, append: Boolean) {
+        val isPartnerMode = category == "partner" || category == "anime"
         if (append) {
             loadingMore = true
         } else {
             loading = true
             error = null
-            // Instant Supabase cache preview on first page
-            if (page == 1 && trendingItems.isEmpty()) {
+            if (!isPartnerMode && page == 1 && catalogItems.isEmpty()) {
                 val cached = SupabaseApi.fetchCachedTrending(category, 20)
                 if (cached.isNotEmpty()) {
-                    trendingItems = cached
+                    catalogItems = cached
                 }
             }
         }
         try {
-            val res = KinoApi.fetchTrending(category, page)
-            trendingPage = res.page
-            trendingTotalPages = res.totalPages
-            trendingItems = if (append) {
-                val seen = trendingItems.map { it.id }.toMutableSet()
-                trendingItems + res.items.filter { seen.add(it.id) }
+            if (isPartnerMode) {
+                val nextOffset = if (append) partnerOffset else 0
+                val res = if (category == "anime") {
+                    KinoApi.fetchPartnerAnime(limit = 40, offset = nextOffset)
+                } else {
+                    KinoApi.fetchPartnerCatalog(type = "all", limit = 40, offset = nextOffset)
+                }
+                partnerOffset = res.offset + res.items.size
+                partnerHasMore = res.hasMore
+                catalogItems = if (append) {
+                    val seen = catalogItems.map { it.id }.toMutableSet()
+                    catalogItems + res.items.filter { seen.add(it.id) }
+                } else {
+                    res.items
+                }
             } else {
-                res.items
+                val res = KinoApi.fetchTrending(category, page)
+                trendingPage = res.page
+                trendingTotalPages = res.totalPages
+                catalogItems = if (append) {
+                    val seen = catalogItems.map { it.id }.toMutableSet()
+                    catalogItems + res.items.filter { seen.add(it.id) }
+                } else {
+                    res.items
+                }
             }
             error = null
         } catch (err: Exception) {
-            if (!append && trendingItems.isEmpty()) {
+            if (!append && catalogItems.isEmpty()) {
                 error = err.message ?: "Проверьте подключение к интернету"
             }
         } finally {
@@ -139,10 +185,24 @@ fun KinoTvApp() {
         loading = true
         error = null
         try {
-            val vibix = runCatching { KinoApi.searchVibix(q, 30) }.getOrDefault(emptyList())
-            val meta = runCatching { KinoApi.searchMetadata(q, "all", 1) }.getOrDefault(emptyList())
-            val seen = mutableSetOf<String>()
-            searchResults = (vibix + meta).filter { seen.add(it.id) }
+            if (mediaFilter == "anime") {
+                searchResults = KinoApi.fetchPartnerAnime(query = q, limit = 40).items
+            } else {
+                coroutineScope {
+                    val partnerDeferred = async {
+                        runCatching { KinoApi.fetchPartnerCatalog(type = "all", query = q, limit = 40).items }
+                            .getOrDefault(emptyList())
+                    }
+                    val metaDeferred = async {
+                        runCatching { KinoApi.searchMetadata(q, "all", 1) }
+                            .getOrDefault(emptyList())
+                    }
+                    searchResults = KinoApi.mergePartnerAndMetadata(
+                        partnerDeferred.await(),
+                        metaDeferred.await(),
+                    )
+                }
+            }
         } catch (err: Exception) {
             error = err.message ?: "Ошибка поиска"
         } finally {
@@ -156,10 +216,12 @@ fun KinoTvApp() {
         syncAccountData(current)
     }
 
-    // Reload trending when switching top-level category (outside search & saved)
+    // Reload catalog when switching top-level category (outside search & saved)
     LaunchedEffect(mediaFilter) {
         if (mediaFilter != "saved" && searchQuery.trim().length < 2 && activeGenreId == null) {
-            loadTrending(mediaFilter, page = 1, append = false)
+            partnerOffset = 0
+            partnerHasMore = false
+            loadCatalog(mediaFilter, page = 1, append = false)
         }
     }
 
@@ -175,11 +237,13 @@ fun KinoTvApp() {
     }
 
     // Hardware Back button routing
-    BackHandler(enabled = route != TvRoute.Home) {
+    BackHandler(enabled = route != TvRoute.Intro && route != TvRoute.ProfilePicker && route != TvRoute.Home) {
         route = when (val current = route) {
             is TvRoute.Player -> current.returnTo
             is TvRoute.Watch -> TvRoute.Home
-            TvRoute.Auth -> TvRoute.Home
+            TvRoute.Auth -> TvRoute.ProfilePicker
+            TvRoute.Intro -> TvRoute.ProfilePicker
+            TvRoute.ProfilePicker -> TvRoute.ProfilePicker
             TvRoute.Home -> TvRoute.Home
         }
     }
@@ -220,28 +284,110 @@ fun KinoTvApp() {
     }
 
     val isSearching = searchQuery.trim().length >= 2
-    val displayedItems = when {
+    val isPartnerMode = mediaFilter == "partner" || mediaFilter == "anime"
+    val rawDisplayedItems = when {
         mediaFilter == "saved" -> savedItems
         isSearching -> searchResults
-        else -> trendingItems
+        else -> catalogItems
     }
-    val heading = when {
+    val activeSubProfile = if (session != null && activeSubProfileId != null) {
+        subProfiles.firstOrNull { it.id == activeSubProfileId }
+    } else null
+    val isKidsActive = profileMode == TvProfileMode.KIDS || activeSubProfile?.isKids == true
+
+    val displayedItems = if (isKidsActive && mediaFilter != "saved") {
+        rawDisplayedItems.filter { it.isKidsSafe() }
+    } else {
+        rawDisplayedItems
+    }
+    val baseHeading = when {
         mediaFilter == "saved" -> "Избранное"
         activeGenreId != null -> TV_GENRES.firstOrNull { it.id == activeGenreId }?.name ?: "Подборка"
         isSearching -> "Поиск: ${searchQuery.trim()}"
         mediaFilter == "movie" -> "Популярные фильмы"
         mediaFilter == "tv" -> "Популярные сериалы"
+        mediaFilter == "partner" -> "Наши релизы"
+        mediaFilter == "anime" -> "Аниме"
         else -> "Сейчас смотрят"
+    }
+    val heading = if (isKidsActive && mediaFilter != "saved") {
+        "$baseHeading · Kids 0–12+"
+    } else baseHeading
+    val canLoadMore = if (isPartnerMode) {
+        partnerHasMore && activeGenreId == null
+    } else {
+        trendingPage < trendingTotalPages && activeGenreId == null
     }
 
     when (val current = route) {
+        TvRoute.Intro -> IntroScreen(
+            onFinished = { route = TvRoute.ProfilePicker }
+        )
+
+        TvRoute.ProfilePicker -> ProfilePickerScreen(
+            session = session,
+            lastProfile = profileMode,
+            subProfiles = subProfiles,
+            activeSubProfileId = activeSubProfileId,
+            onSelectProfile = { mode, subProfile ->
+                profileMode = mode
+                store.saveLastProfile(mode)
+                activeSubProfileId = subProfile?.id
+                store.saveActiveSubProfileId(subProfile?.id)
+                if (mode == TvProfileMode.KIDS || subProfile?.isKids == true) {
+                    activeGenreId = null
+                    searchQuery = ""
+                    mediaFilter = "all"
+                }
+                route = TvRoute.Home
+            },
+            onCreateProfile = { name, colorHex, isKids ->
+                val activeSession = session
+                    ?: return@ProfilePickerScreen Result.failure(IllegalStateException("Войдите в аккаунт"))
+                val nextOrder = (subProfiles.maxOfOrNull { it.sortOrder } ?: -1) + 1
+                SupabaseApi.createUserProfile(activeSession, name, colorHex, isKids, nextOrder)
+                    .onSuccess { created ->
+                        val nextList = subProfiles + created
+                        subProfiles = nextList
+                        store.saveSubProfiles(nextList)
+                        activeSubProfileId = created.id
+                        store.saveActiveSubProfileId(created.id)
+                    }
+            },
+            onDeleteProfile = { profileId ->
+                val activeSession = session
+                    ?: return@ProfilePickerScreen Result.failure(IllegalStateException("Войдите в аккаунт"))
+                SupabaseApi.deleteUserProfile(activeSession, profileId)
+                    .onSuccess {
+                        val nextList = subProfiles.filterNot { it.id == profileId }
+                        subProfiles = nextList
+                        store.saveSubProfiles(nextList)
+                        if (activeSubProfileId == profileId) {
+                            activeSubProfileId = null
+                            store.saveActiveSubProfileId(null)
+                        }
+                    }
+            },
+            onOpenAuth = { route = TvRoute.Auth },
+            onSignOut = {
+                session = null
+                store.saveSession(null)
+                subProfiles = emptyList()
+                store.saveSubProfiles(emptyList())
+                activeSubProfileId = null
+                store.saveActiveSubProfileId(null)
+                profileMode = TvProfileMode.GUEST
+                store.saveLastProfile(TvProfileMode.GUEST)
+            },
+        )
+
         TvRoute.Home -> HomeScreen(
             searchQuery = searchQuery,
             onSearchChange = {
                 searchQuery = it
                 if (it.isBlank()) {
                     activeGenreId = null
-                } else {
+                } else if (mediaFilter == "saved") {
                     mediaFilter = "all"
                 }
             },
@@ -254,12 +400,12 @@ fun KinoTvApp() {
                     activeGenreId = null
                     searchQuery = ""
                     mediaFilter = "tv"
-                    scope.launch { loadTrending("tv", page = 1, append = false) }
+                    scope.launch { loadCatalog("tv", page = 1, append = false) }
                 } else if (activeGenreId == genreId) {
                     activeGenreId = null
                     searchQuery = ""
                     mediaFilter = "all"
-                    scope.launch { loadTrending("all", page = 1, append = false) }
+                    scope.launch { loadCatalog("all", page = 1, append = false) }
                 } else {
                     val genreName = TV_GENRES.firstOrNull { it.id == genreId }?.name
                     if (genreName != null) {
@@ -276,11 +422,9 @@ fun KinoTvApp() {
                 mediaFilter = nextFilter
             },
             session = session,
-            onOpenAuth = { route = TvRoute.Auth },
-            onSignOut = {
-                session = null
-                store.saveSession(null)
-            },
+            profileMode = profileMode,
+            activeSubProfile = activeSubProfile,
+            onOpenProfiles = { route = TvRoute.ProfilePicker },
             watchHistory = watchHistory,
             onResumeHistory = { entry ->
                 route = TvRoute.Watch(
@@ -294,20 +438,20 @@ fun KinoTvApp() {
             heading = heading,
             loading = loading,
             loadingMore = loadingMore,
-            canLoadMore = trendingPage < trendingTotalPages && activeGenreId == null,
+            canLoadMore = canLoadMore,
             error = error,
             onRetry = {
                 scope.launch {
                     if (isSearching) performSearch(searchQuery)
-                    else loadTrending(if (mediaFilter == "saved") "all" else mediaFilter, page = 1, append = false)
+                    else loadCatalog(if (mediaFilter == "saved") "all" else mediaFilter, page = 1, append = false)
                 }
             },
             onLoadMore = {
-                if (trendingPage < trendingTotalPages) {
+                if (canLoadMore) {
                     scope.launch {
-                        loadTrending(
+                        loadCatalog(
                             category = if (mediaFilter == "saved") "all" else mediaFilter,
-                            page = trendingPage + 1,
+                            page = if (isPartnerMode) 1 else trendingPage + 1,
                             append = true,
                         )
                     }
@@ -318,7 +462,7 @@ fun KinoTvApp() {
                 searchQuery = ""
                 activeGenreId = null
                 mediaFilter = "all"
-                scope.launch { loadTrending("all", page = 1, append = false) }
+                scope.launch { loadCatalog("all", page = 1, append = false) }
             },
         )
 
@@ -330,12 +474,13 @@ fun KinoTvApp() {
             initialEpisode = current.initialEpisode,
             onBack = { route = TvRoute.Home },
             onToggleSave = ::toggleSave,
-            onPlay = { playItem, season, episode ->
+            onPlay = { playItem, season, episode, trackLabel ->
                 recordHistory(playItem, season, episode)
                 route = TvRoute.Player(
                     item = playItem,
                     season = season,
                     episode = episode,
+                    trackLabel = trackLabel,
                     returnTo = current.copy(item = playItem, initialSeason = season, initialEpisode = episode),
                 )
             },
@@ -343,10 +488,14 @@ fun KinoTvApp() {
             onRecordHistory = ::recordHistory,
         )
 
-        is TvRoute.Player -> VibixPlayerScreen(
-            item = current.item,
-            season = current.season,
-            episode = current.episode,
+        is TvRoute.Player -> StreamPlayerScreen(
+            initialItem = current.item,
+            initialSeason = current.season,
+            initialEpisode = current.episode,
+            initialTrackLabel = current.trackLabel,
+            onEpisodeChanged = { season, episode ->
+                recordHistory(current.item, season, episode)
+            },
             onBack = { route = current.returnTo },
         )
 
@@ -354,10 +503,12 @@ fun KinoTvApp() {
             onSignedIn = { newSession ->
                 session = newSession
                 store.saveSession(newSession)
+                profileMode = TvProfileMode.ACCOUNT
+                store.saveLastProfile(TvProfileMode.ACCOUNT)
                 route = TvRoute.Home
                 scope.launch { syncAccountData(newSession) }
             },
-            onBack = { route = TvRoute.Home },
+            onBack = { route = TvRoute.ProfilePicker },
         )
     }
 }

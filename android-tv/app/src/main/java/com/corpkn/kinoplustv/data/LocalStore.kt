@@ -53,9 +53,48 @@ class LocalStore(context: Context) {
         prefs.edit().putString(KEY_HISTORY, arr.toString()).apply()
     }
 
+    fun loadLastProfile(): TvProfileMode {
+        val raw = prefs.getString(KEY_PROFILE, null) ?: return TvProfileMode.GUEST
+        return runCatching { TvProfileMode.valueOf(raw) }.getOrDefault(TvProfileMode.GUEST)
+    }
+
+    fun saveLastProfile(mode: TvProfileMode) {
+        prefs.edit().putString(KEY_PROFILE, mode.name).apply()
+    }
+
+    fun loadSubProfiles(): List<UserSubProfile> {
+        val raw = prefs.getString(KEY_SUB_PROFILES, null) ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    UserSubProfile.fromJson(arr.optJSONObject(i))?.let(::add)
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    fun saveSubProfiles(items: List<UserSubProfile>) {
+        val arr = JSONArray().apply { items.take(6).forEach { put(it.toJson()) } }
+        prefs.edit().putString(KEY_SUB_PROFILES, arr.toString()).apply()
+    }
+
+    fun loadActiveSubProfileId(): String? =
+        prefs.getString(KEY_ACTIVE_SUB_PROFILE, null)?.takeIf { it.isNotBlank() }
+
+    fun saveActiveSubProfileId(id: String?) {
+        prefs.edit().apply {
+            if (id.isNullOrBlank()) remove(KEY_ACTIVE_SUB_PROFILE)
+            else putString(KEY_ACTIVE_SUB_PROFILE, id)
+        }.apply()
+    }
+
     companion object {
         private const val KEY_SESSION = "session_v1"
         private const val KEY_FAVORITES = "favorites_v1"
         private const val KEY_HISTORY = "history_v1"
+        private const val KEY_PROFILE = "last_profile_v1"
+        private const val KEY_SUB_PROFILES = "sub_profiles_v1"
+        private const val KEY_ACTIVE_SUB_PROFILE = "active_sub_profile_v1"
     }
 }

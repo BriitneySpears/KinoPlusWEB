@@ -5,8 +5,6 @@ import type {InfoPageId} from '../data/legalPages';
 
 interface SiteFooterProps {
   onHome: () => void;
-  onGenres: () => void;
-  onCatalog: () => void;
   onSaved: () => void;
   onOpenPage: (id: InfoPageId) => void;
 }
@@ -16,8 +14,6 @@ const TELEGRAM_URL = 'https://t.me/FilmsBritney';
 
 export function SiteFooter({
   onHome,
-  onGenres,
-  onCatalog,
   onSaved,
   onOpenPage,
 }: SiteFooterProps) {
@@ -214,33 +210,6 @@ export function SiteFooter({
               <li>
                 <button
                   type="button"
-                  onClick={onHome}
-                  className="cursor-pointer transition-colors hover:text-[#FFE01B]"
-                >
-                  Главная
-                </button>
-              </li>
-              <li>
-                <button
-                  type="button"
-                  onClick={onGenres}
-                  className="cursor-pointer transition-colors hover:text-[#FFE01B]"
-                >
-                  Жанры
-                </button>
-              </li>
-              <li>
-                <button
-                  type="button"
-                  onClick={onCatalog}
-                  className="cursor-pointer transition-colors hover:text-[#FFE01B]"
-                >
-                  Каталог
-                </button>
-              </li>
-              <li>
-                <button
-                  type="button"
                   onClick={onSaved}
                   className="cursor-pointer transition-colors hover:text-[#FFE01B]"
                 >
@@ -276,28 +245,10 @@ export function SiteFooter({
               <li>
                 <button
                   type="button"
-                  onClick={() => onOpenPage('cookies')}
-                  className="cursor-pointer transition-colors hover:text-[#FFE01B]"
-                >
-                  Настройки cookie
-                </button>
-              </li>
-              <li>
-                <button
-                  type="button"
                   onClick={() => onOpenPage('terms')}
                   className="cursor-pointer transition-colors hover:text-[#FFE01B]"
                 >
                   Условия использования
-                </button>
-              </li>
-              <li>
-                <button
-                  type="button"
-                  onClick={() => onOpenPage('billing')}
-                  className="cursor-pointer transition-colors hover:text-[#FFE01B]"
-                >
-                  Бесплатный доступ
                 </button>
               </li>
               <li>
